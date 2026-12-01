@@ -98,8 +98,8 @@ export function askAdvisor(question: string, w: Wallet, today: string): AdvisorA
         ...empty,
         kind: "unsupported",
         paragraphs: [
-          `Reward Route doesn't cover ${what}, so it won't guess. Supported: direct airfare, direct hotels, dining and everyday purchases in USD, plus the Chase $300 travel credit.`,
-          "See the Rule Library for the full coverage list and official sources.",
+          `Card Compass doesn't cover ${what}, so it won't guess. Supported: direct airfare, direct hotels, dining and everyday purchases in USD, plus the Chase $300 travel credit.`,
+          "See Card rules under each card in Wallet for supported terms and official sources.",
         ],
         trace,
       };

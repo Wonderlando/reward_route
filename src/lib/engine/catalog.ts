@@ -63,7 +63,7 @@ export interface TermSnippet {
   cardId: CardId;
   title: string;
   quote: string;
-  /** How Reward Route applies it. */
+  /** How Card Compass applies it. */
   applied: string;
   url: string;
   keywords: readonly string[];
@@ -139,7 +139,7 @@ export const TERMS: readonly TermSnippet[] = [
     quote:
       "Annual means the year beginning with your account open date through the first statement date after your account open date anniversary … Statement credits will be issued for the year in which the transaction posts to your account.",
     applied:
-      "Reward Route treats the benefit year as 12 months from the start date you confirm. Because the true year ends on a statement date, purchases near the boundary are flagged as uncertain.",
+      "Card Compass treats the benefit year as 12 months from the start date you confirm. Because the true year ends on a statement date, purchases near the boundary are flagged as uncertain.",
     url: SOURCES.chase,
     keywords: ["year", "anniversary", "period", "posts", "statement date", "reset", "chase"],
   },

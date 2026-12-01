@@ -42,6 +42,8 @@ export const walletSchema = z.object({
     ]),
   }),
   events: z.array(eventSchema).max(10_000),
+  credits: z.record(z.string(), z.object({ usedCents: cents, periodKey: z.string().max(40), confirmedOn: isoDate })).optional(),
+  history: z.array(z.object({ id: z.string().min(1).max(600), cardId: z.enum(["amex_platinum", "chase_sapphire_reserve"]), date: isoDate, description: z.string().max(200), signedCents: z.number().int().min(-100_000_000_00).max(100_000_000_00), type: z.string().max(80), creditId: z.string().max(80).optional(), points: z.number().int().min(0).optional(), creditCents: cents.optional() })).max(100_000).optional(),
 });
 export type Wallet = z.infer<typeof walletSchema>;
 
@@ -112,7 +114,7 @@ export function parseWalletExport(text: string): { ok: true; wallet: Wallet } | 
   const r = exportSchema.safeParse(json);
   if (!r.success) {
     const issue = r.error.issues[0];
-    return { ok: false, error: `Not a valid Reward Route wallet file${issue ? ` (${issue.path.join(".") || "root"}: ${issue.message})` : ""}.` };
+    return { ok: false, error: `Not a valid Card Compass wallet file${issue ? ` (${issue.path.join(".") || "root"}: ${issue.message})` : ""}.` };
   }
   return { ok: true, wallet: r.data.wallet };
 }

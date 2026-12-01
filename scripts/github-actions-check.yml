@@ -1,4 +1,4 @@
-name: Verify Reward Route
+name: Verify Card Compass
 on: [push, pull_request]
 permissions:
   contents: read

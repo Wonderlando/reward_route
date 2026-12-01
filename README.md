@@ -1,4 +1,4 @@
-# Reward Route
+# Card Compass
 
 Compare US personal American Express Platinum and Chase Sapphire Reserve cards for direct flights, direct hotels, dining and ordinary purchases. Open Advisor for an estimated dollar value, points, available travel credit, the alternative card and the underlying issuer terms. The local question feature retrieves supported rules and uses the same calculator.
 
