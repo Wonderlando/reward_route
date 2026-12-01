@@ -92,6 +92,23 @@ export function askAdvisor(question: string, w: Wallet, today: string): AdvisorA
   if (q.length === 0) return { ...empty, kind: "clarify", paragraphs: ["Ask a question, for example: “Which card for a $400 flight?”"], trace };
   if (q.length > 500) return { ...empty, kind: "clarify", paragraphs: ["Please keep questions under 500 characters."], trace };
 
+  if (/\b(dining|dinner|restaurant|restaurants|resy|doordash)\b/i.test(q) &&
+      /\b(saved|savings|save|saving|received|earned|used)\b/i.test(q)) {
+    const diningIds = new Set(["resy", "chase-dining", "doordash-15"]);
+    const rows = (w.history ?? []).filter((row) =>
+      row.date.slice(0, 4) === today.slice(0, 4) && row.date <= today &&
+      row.creditId && diningIds.has(row.creditId) && w[row.cardId].selected
+    );
+    const total = rows.reduce((sum, row) =>
+      sum + (row.creditCents ?? (row.signedCents < 0 ? -row.signedCents : 0)), 0);
+    const paragraphs = rows.length
+      ? [`Your recorded dining-related credits total ${formatUsd(total)} in ${today.slice(0, 4)}, across ${rows.length} transaction${rows.length === 1 ? "" : "s"}.`]
+      : [`I don't see any recorded dining-related credits for ${today.slice(0, 4)} in this wallet.`];
+    paragraphs.push("This uses matched statement credits and recorded demo credits for Resy, Exclusive Tables and eligible DoorDash orders. Other savings or missing transactions aren't included.");
+    paragraphs.push("Import year-to-date statements and review their credit matches in Configuration to improve the total.");
+    return { ...empty, kind: "info", paragraphs, trace: [] };
+  }
+
   for (const [re, what] of UNSUPPORTED) {
     if (re.test(q)) {
       return {

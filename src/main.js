@@ -5,7 +5,7 @@ import {todayIso,isValidIsoDate,addYears,addDays} from './lib/engine/dates';
 import {formatUsd,formatCpp,parseUsdToCents} from './lib/engine/money';
 import {recommend} from './lib/engine/rank';
 import {STORAGE_KEY,loadStore,storeSchema,demoWallet,emptyPersonalWallet,toEngineWallet,exportWallet,parseWalletExport,chaseRemainingCents,creditEventsApplied} from './lib/wallet/schema';
-import {askAdvisor,parseAmount,parseCategory} from './lib/advisor/agent';
+import {runModelAgent} from './lib/advisor/model-agent';
 import {buildImportPlan,applyImportPlan} from './lib/csv/review';
 import {sampleChaseCsv} from './lib/csv/sample';
 import {parseCsv,MAX_CSV_BYTES} from './lib/csv/parse';
@@ -17,8 +17,8 @@ const name=id=>CARDS[id].name,link=id=>`<a href="${CARDS[id].source}" target="_b
 let raw=null,offline=false;try{raw=localStorage.getItem(STORAGE_KEY)}catch{offline=true}
 let {store,warning}=loadStore(raw,day),plan=null,timer;
 let purchase={amountCents:40000,date:day,category:"airfare",travelEligibility:"yes"};
-let conversation=[], pendingPurchase=null;
-let apiKey="", apiProvider="openai", historyDraft=null;
+let conversation=[];
+let apiKey="", apiProvider="openai", parleyModel="bedrock/claude-sonnet-4-6", historyDraft=null;
 let setupStage=null;
 try { if(localStorage.getItem('reward-route:setup-complete')!=='yes') setupStage='welcome'; } catch { setupStage='welcome'; }
 let creditCardFilter="all", creditStatusFilter="all", statementCardFilter="all";
@@ -39,35 +39,25 @@ function advisor(){
  $("#main").innerHTML=`<div class="advisor-shell"><div class="intro-chat"><p class="eyebrow credit-label">YOUR REWARDS ADVISOR</p><h1>Make every purchase count.</h1><p class="sub">Tell me what you’re buying and I’ll compare the cards in your wallet.</p></div><section class="chat-panel" aria-label="Advisor conversation"><div class="chat-messages" id="messages" aria-live="polite"></div><form id="ask" class="chat-compose"><label class="sr-only" for="question">Ask about a purchase or benefit</label><input id="question" maxlength="350" required autocomplete="off" placeholder="Ask about a $400 flight, dinner, or your credits"><button class="primary" type="submit">Send</button></form><p class="chat-footnote">Estimates use your wallet and supported card terms.</p></section><p class="advisor-links"><a href="#wallet">Manage wallet</a> · <a href="#credits">View credits</a> · <a href="#config">Upload statements</a></p></div>`;
  function draw(){
   const messages=conversation.length?conversation:[{role:'assistant',paragraphs:['Hi! What are you planning to buy? Tell me the amount and whether it’s a direct flight, direct hotel, dining, or an everyday purchase.']}];
-  $("#messages").innerHTML=messages.map(message=>`<article class="chat-message ${message.role}"><span class="chat-avatar" aria-hidden="true">${message.role==='user'?'Y':'R'}</span><div class="chat-bubble">${message.paragraphs.map(text=>`<p>${esc(text)}</p>`).join('')}${message.outcomes?.length?`<div class="chat-comparison">${message.outcomes.map(o=>`<div class="chat-card-row"><div><b>${esc(name(o.cardId))}</b><small>${o.points.toLocaleString()} points · ${formatUsd(o.creditCents)} credit</small></div><strong>${formatUsd(o.netBenefitCents)}</strong></div>`).join('')}</div>`:''}${message.citations?.length?`<div class="chat-sources">${[...new Set(message.citations.map(c=>c.cardId))].map(id=>link(id)).join(' · ')}</div>`:''}</div></article>`).join('');
+  $("#messages").innerHTML=messages.map(message=>`<article class="chat-message ${message.role}"><span class="chat-avatar" aria-hidden="true">${message.role==='user'?'Y':'R'}</span><div class="chat-bubble">${message.paragraphs.map(text=>`<p>${esc(text)}</p>`).join('')}${message.trace?.length?`<details><summary>See tools used</summary>${message.trace.map(t=>`<p><strong>${esc(t.name)}</strong> · ${esc(JSON.stringify(t.args))}</p>`).join('')}</details>`:''}${message.outcomes?.length?`<div class="chat-comparison">${message.outcomes.map(o=>`<div class="chat-card-row"><div><b>${esc(name(o.cardId))}</b><small>${o.points.toLocaleString()} points · ${formatUsd(o.creditCents)} credit</small></div><strong>${formatUsd(o.netBenefitCents)}</strong></div>`).join('')}</div>`:''}${message.citations?.length?`<div class="chat-sources">${[...new Set(message.citations.map(c=>c.cardId))].map(id=>link(id)).join(' · ')}</div>`:''}</div></article>`).join('');
   $("#messages").scrollTop=$("#messages").scrollHeight;
  }
  draw();
  on("#ask","submit",async()=>{
   const input=$("#question"),question=input.value.trim();if(!question)return;const activeProfile=store.active;
   conversation.push({role:'user',paragraphs:[question]});
-  let amount=parseAmount(question),category=parseCategory(question), combined=question;
-  if(pendingPurchase){
-   if(amount===null) amount=pendingPurchase.amount;
-   if(!category) category=pendingPurchase.category;
-   combined=pendingPurchase.question+' '+question;
+  input.value='';draw();input.disabled=true;const agentSend=$('#ask button');agentSend.disabled=true;
+  try {
+   if(!apiKey)throw Error('Connect an AI provider in Configuration to use the advisor.');
+   const result=await runModelAgent({provider:apiProvider,key:apiKey,model:parleyModel,conversation,wallet:structuredClone(wallet()),today:day});
+   if(store.active===activeProfile)conversation.push({role:'assistant',paragraphs:[result.text],trace:result.trace});
+  } catch(error) {
+   if(store.active===activeProfile)conversation.push({role:'assistant',paragraphs:[`I couldn't complete that request: ${error.message}`],citations:[]});
+  } finally {
+   input.disabled=false;agentSend.disabled=false;
+   if(route()==='advisor'&&$('#messages')){draw();$('#question')?.focus({preventScroll:true})}
   }
-  let answer=askAdvisor(combined,wallet(),day);
-  if(answer.kind!=='unsupported'&&amount!=='invalid'&&(amount!==null||category)){
-   if(amount===null){pendingPurchase={amount:null,category,question:combined};answer={paragraphs:['How much is the purchase in US dollars?'],citations:[],recommendation:null};}
-   else if(!category){pendingPurchase={amount,category:null,question:combined};answer={paragraphs:[`What kind of ${formatUsd(amount)} purchase is it? Choose a direct flight, direct hotel, dining, or an everyday purchase.`],citations:[],recommendation:null};}
-   else {answer=askAdvisor(combined,wallet(),day);pendingPurchase=answer.kind==='recommendation'?null:pendingPurchase;}
-  }else if(answer.kind==='unsupported'||amount==='invalid') pendingPurchase=null;
-  if(apiKey){
-   input.value='';draw();input.disabled=true;const send=$('#ask button');send.disabled=true;
-   try {
-    const prompt=JSON.stringify({question,localResult:answer.paragraphs});
-    const instruction='Explain the supplied reward calculation clearly and briefly. Preserve all numbers and conditions exactly. Do not invent rewards or claim access to bank accounts. If the result asks for clarification, ask that question.';
-    const request=apiProvider==='gemini'?{url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',headers:{'x-goog-api-key':apiKey,'Content-Type':'application/json'},body:{systemInstruction:{parts:[{text:instruction}]},contents:[{role:'user',parts:[{text:prompt}]}]}}:{url:'https://api.openai.com/v1/responses',headers:{'Authorization':`Bearer ${apiKey}`,'Content-Type':'application/json'},body:{model:'gpt-4.1-mini',store:false,instructions:instruction,input:prompt}};
-    const response=await fetch(request.url,{method:'POST',headers:request.headers,body:JSON.stringify(request.body)});if(!response.ok)throw Error(`API request failed (${response.status})`);const data=await response.json();const generated=apiProvider==='gemini'?(data.candidates||[]).flatMap(candidate=>candidate.content?.parts||[]).map(part=>part.text||'').join(''):(data.output||[]).flatMap(item=>item.content||[]).filter(item=>item.type==='output_text').map(item=>item.text).join('');if(generated)answer={...answer,paragraphs:[generated,...(answer.recommendation?answer.paragraphs:[])]};
-   }catch(error){answer={...answer,paragraphs:[...answer.paragraphs,`Model unavailable: ${error.message}. Showing local results.`]};}finally{input.disabled=false;send.disabled=false}
-  }
-  if(store.active!==activeProfile)return;conversation.push({role:'assistant',paragraphs:answer.paragraphs,citations:answer.citations,outcomes:answer.recommendation?.outcomes});if(route()==='advisor'&&$('#messages')){input.value='';draw();$('#question')?.focus({preventScroll:true})}
+
  });
 }
 
@@ -141,8 +131,15 @@ function statementsPage(){
 }
 function configPage(){
  const history=wallet().history||[];
- $("#main").innerHTML=intro("Configuration","Connect the advisor and import year-to-date statement activity.")+`<section class="panel"><h2>AI provider</h2><p class="sub">Optional. Your key stays in this browser tab’s memory until it is closed or refreshed; it is sent directly to the selected API provider. When enabled, your question and local advisor result are sent to the selected provider. Usage may incur charges.</p><form id="api-form">${field("Provider",`<select name="provider"><option value="openai" ${apiProvider==='openai'?'selected':''}>OpenAI</option><option value="gemini" ${apiProvider==='gemini'?'selected':''}>Google Gemini</option></select>`)}${field("API key",'<input name="key" type="password" autocomplete="off" placeholder="Enter your provider API key" required>')}<div class="actions"><button class="primary">Use key for this session</button><button type="button" id="remove-key">Remove key</button><span class="hint" id="api-status">${apiKey?'Key set for this session':'No key set'}</span></div></form></section><section class="panel block"><h2>Year-to-date statements</h2><p class="sub">Upload Amex and Chase activity CSVs from this calendar year. Review suggested posted credits before updating your balances. Transactions stay in this browser.</p>${field("Select one or more CSV files",'<input id="history-files" type="file" accept=".csv,text/csv" multiple>')}<div id="history-review"></div><p class="hint">${history.length.toLocaleString()} saved transactions in this wallet.${history.length?` Years: ${[...new Set(history.map(row=>row.date.slice(0,4)))].sort().join(', ')}.`:""}</p></section>`;
- on('#api-form','submit',()=>{const key=$('#api-form').elements.key.value.trim();if(!key)throw Error('Enter an API key.');apiProvider=$('#api-form').elements.provider.value;apiKey=key;$('#api-form').elements.key.value='';$('#api-status').textContent='Key set for this session';notify('API key set for this session.')});
+ $("#main").innerHTML=intro("Configuration","Connect the advisor and import year-to-date statement activity.")+`<section class="panel"><h2>AI provider</h2><p class="sub">Optional. Your key stays in this browser tab’s memory until it is closed or refreshed; it is sent directly to the selected API provider. When enabled, your questions and relevant wallet, credit and statement details requested by the advisor are sent to the selected provider. Usage may incur charges.</p><form id="api-form">${field("Provider",`<select name="provider"><option value="openai" ${apiProvider==='openai'?'selected':''}>OpenAI</option><option value="gemini" ${apiProvider==='gemini'?'selected':''}>Google Gemini</option></select>`)}${field("API key",'<input name="key" type="password" autocomplete="off" placeholder="Enter your provider API key" required>')}<div class="actions"><button class="primary">Use key for this session</button><button type="button" id="remove-key">Remove key</button><span class="hint" id="api-status">${apiKey?'Key set for this session':'No key set'}</span></div></form></section><section class="panel block"><h2>Year-to-date statements</h2><p class="sub">Upload Amex and Chase activity CSVs from this calendar year. Review suggested posted credits before updating your balances. Transactions stay in this browser.</p>${field("Select one or more CSV files",'<input id="history-files" type="file" accept=".csv,text/csv" multiple>')}<div id="history-review"></div><p class="hint">${history.length.toLocaleString()} saved transactions in this wallet.${history.length?` Years: ${[...new Set(history.map(row=>row.date.slice(0,4)))].sort().join(', ')}.`:""}</p></section>`;
+ const providerSelect=$('#api-form').elements.provider;
+ providerSelect.add(new Option('MIT Parley (Claude)','parley',false,apiProvider==='parley'));
+ const modelField=document.createElement('label');modelField.className='field';modelField.textContent='Parley model ID';
+ const modelInput=document.createElement('input');modelInput.name='parley-model';modelInput.value=parleyModel;modelInput.maxLength=120;modelInput.autocomplete='off';modelField.append(modelInput);
+ providerSelect.closest('label').after(modelField);
+ const toggleModel=()=>{modelField.hidden=providerSelect.value!=='parley'};
+ toggleModel();providerSelect.addEventListener('change',toggleModel);
+ on('#api-form','submit',()=>{const key=$('#api-form').elements.key.value.trim();if(!key)throw Error('Enter an API key.');const provider=providerSelect.value;if(provider==='parley'){const model=modelInput.value.trim();if(!model)throw Error('Enter a Parley model ID.');parleyModel=model}apiProvider=provider;apiKey=key;$('#api-form').elements.key.value='';$('#api-status').textContent='Key set for this session';notify('API key set for this session.')});
  if(!setupStage){$('#main').insertAdjacentHTML('beforeend','<div class="setup-finish"><button id="reopen-setup">Open setup</button></div>');on('#reopen-setup','click',()=>{setupStage='welcome';render();window.scrollTo(0,0)})}
  on('#remove-key','click' ,()=>{apiKey='';$('#api-form').elements.key.value='';$('#api-status').textContent='No key set';notify('API key removed.')});
  on('#history-files','change',async()=>{const files=Array.from($('#history-files').files);if(!files.length)return;const profile=store.active,rows=[],errors=[];for(const file of files){if(file.size>MAX_CSV_BYTES){errors.push(`${file.name}: file exceeds 1 MB.`);continue}const parsed=parseCsv(await file.text());if(!parsed.ok){errors.push(`${file.name}: ${parsed.error}`);continue}const adapter=detectAdapter(parsed.rows[0]||[]);if(!adapter){errors.push(`${file.name}: unsupported columns.`);continue}const counts=new Map();for(const row of normalizeRows(adapter,parsed.rows)){if(row.error||!row.date||row.signedCents===null){errors.push(`${file.name}, row ${row.line}: ${row.error||'invalid transaction'}`);continue}if(row.date.slice(0,4)!==day.slice(0,4)){continue}if(row.date>day){errors.push(`${file.name}, row ${row.line}: future date`);continue}const base=JSON.stringify([adapter.cardId,row.date,row.signedCents,row.description.slice(0,200),row.reference.slice(0,120)]);const occurrence=(counts.get(base)||0)+1;counts.set(base,occurrence);rows.push({id:`${base}#${occurrence}`,cardId:adapter.cardId,date:row.date,description:row.description.slice(0,200),signedCents:row.signedCents,type:row.type.slice(0,80)})}}if(profile!==store.active||(route()!=='config'&&setupStage!=='details'))return;const existing=new Set((wallet().history||[]).map(row=>row.id)),unique=[];for(const row of rows){if(!existing.has(row.id)){existing.add(row.id);unique.push(row)}}historyDraft={profile,rows:unique};
@@ -184,5 +181,5 @@ function setupPage(){
 }
 function render(){const p=route();$("#profile").value=store.active;$("#profile").disabled=!!setupStage;document.querySelector("nav").hidden=!!setupStage;document.querySelectorAll("nav a").forEach(a=>a.hash==="#"+p?a.setAttribute("aria-current","page"):a.removeAttribute("aria-current"));if(setupStage)setupPage();else ({advisor,wallet:walletPage,credits:creditsPage,statements:statementsPage,config:configPage})[p]();if(warning||offline)$("#main").insertAdjacentHTML("afterbegin",`<p class="notice">${esc(warning||"Storage is unavailable. Export your wallet before closing this tab.")}</p>`)}
 if(store.active==='demo'&&!store.demo.history?.length)save({...store,demo:addDemoActivity(store.demo)});
-on("#profile","change",()=>{const profile=$("#profile").value;save({...store,active:profile,...(profile==='demo'?{demo:addDemoActivity(store.demo)}:{})});plan=null;conversation=[];pendingPurchase=null;creditCardFilter='all';creditStatusFilter='all';render()});addEventListener("hashchange",()=>{render();scrollTo(0,0)});addEventListener("storage",e=>{if(e.key===STORAGE_KEY){const r=loadStore(e.newValue,day);store=r.store;warning=r.warning;plan=null;render()}});render();
+on("#profile","change",()=>{const profile=$("#profile").value;save({...store,active:profile,...(profile==='demo'?{demo:addDemoActivity(store.demo)}:{})});plan=null;conversation=[];creditCardFilter='all';creditStatusFilter='all';render()});addEventListener("hashchange",()=>{render();scrollTo(0,0)});addEventListener("storage",e=>{if(e.key===STORAGE_KEY){const r=loadStore(e.newValue,day);store=r.store;warning=r.warning;plan=null;render()}});render();
 

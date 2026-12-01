@@ -6,6 +6,7 @@ import { sampleAmexCsv, sampleChaseCsv } from "@/lib/csv/sample";
 import { demoWallet, emptyPersonalWallet, chaseRemainingCents, amexUsedCents, toEngineWallet, exportWallet, parseWalletExport, loadStore, defaultStore, type Wallet } from "@/lib/wallet/schema";
 import { recommend } from "@/lib/engine/rank";
 import { askAdvisor } from "@/lib/advisor/agent";
+import { runModelAgent } from "@/lib/advisor/model-agent";
 
 const TODAY = "2026-06-15";
 const plan = (csv: string, w: Wallet, today = TODAY) => {
@@ -160,6 +161,33 @@ describe("wallet persistence", () => {
 });
 
 describe("advisor tools", () => {
+  it("lets the model call tools and uses the tool results in a follow-up request", async () => {
+    const wallet = demoWallet(TODAY);
+    wallet.history = [{ id:"1",cardId:"amex_platinum",date:"2026-05-01",description:"Resy credit",signedCents:-3000,type:"credit",creditId:"resy" }];
+    const requests: any[] = [];
+    const fetcher = async (_url: string, request: any) => {
+      requests.push(JSON.parse(request.body));
+      return { ok:true, json:async()=>requests.length===1
+        ? { choices:[{message:{role:"assistant",content:null,tool_calls:[{ id:"call-1",type:"function",function:{name:"search_transactions",arguments:JSON.stringify({start_date:"2026-01-01",end_date:TODAY,card:"all",credit_id:"resy"})} }]}}] }
+        : { choices:[{message:{role:"assistant",content:"You saved $30 in recorded Resy credits."}}] } };
+    };
+    const result = await runModelAgent({provider:"parley",key:"test-key",model:"test-model",conversation:[{role:"user",paragraphs:["How much did I save on Resy?"]}],wallet,today:TODAY,fetcher});
+    assert.equal(result.text, "You saved $30 in recorded Resy credits.");
+    assert.equal(result.trace[0].name, "search_transactions");
+    assert.equal(JSON.parse(requests[1].messages.at(-1).content).total_recorded_credit_cents, 3000);
+  });
+  it("reports recorded dining credits for the current year", () => {
+    const wallet = demoWallet(TODAY);
+    wallet.history = [
+      { id: "1", cardId: "amex_platinum", date: "2026-04-01", description: "Resy", signedCents: -3000, type: "credit", creditId: "resy" },
+      { id: "2", cardId: "chase_sapphire_reserve", date: "2026-04-02", description: "DoorDash", signedCents: 2000, type: "Purchase", creditId: "doordash-15", creditCents: 1500 },
+      { id: "3", cardId: "amex_platinum", date: "2025-04-01", description: "Resy", signedCents: -9000, type: "credit", creditId: "resy" },
+    ];
+    const answer = askAdvisor("how much have I saved on dining this year", wallet, TODAY);
+    assert.equal(answer.kind, "info");
+    assert.match(answer.paragraphs[0]!, /\$45\.00/);
+    assert.match(askAdvisor("how much have I saved on dining this year", demoWallet(TODAY), TODAY).paragraphs[0]!, /don't see/);
+  });
   it("answers the demo question with the deterministic ranking and citations", () => {
     const a = askAdvisor("Which card for a $400 flight?", demoWallet(TODAY), TODAY);
     assert.equal(a.kind, "recommendation");
