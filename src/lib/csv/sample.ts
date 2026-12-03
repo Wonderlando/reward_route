@@ -25,3 +25,14 @@ export function sampleAmexCsv(today: string): string {
     `${d(1)},AUTOPAY PAYMENT - THANK YOU,DEMO MEMBER,-00000,-275.55`,
   ].join("\r\n") + "\r\n";
 }
+
+// A follow-on statement for the rich demo, including an ordinary fare adjustment.
+export function demoTopUpCsv(today: string): string {
+  const date = us(today);
+  return [
+    'Transaction Date,Post Date,Description,Category,Type,Amount,Memo',
+    date+','+date+',BOS AIRPORT PARKING,Travel,Sale,-42.00,',
+    date+','+date+',TRAVEL CREDIT $300/YEAR,Travel,Adjustment,30.00,',
+    date+','+date+',BOS AIRPORT PARKING PARTIAL REFUND,Travel,Return,4.00,'
+  ].join('\r\n');
+}

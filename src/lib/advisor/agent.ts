@@ -1,3 +1,4 @@
+import { creditMovement } from '../wallet/statement-credits';
 // Local, deterministic advisor. A rule-based planner calls typed tools (readWallet, lookupTerms, rank);
 // no language model, no network. Every claim cites a catalog term with its official source URL.
 import { CARDS, CATEGORY_SHORT, TERMS, type Category, type TermSnippet } from "../engine/catalog";
@@ -100,7 +101,7 @@ export function askAdvisor(question: string, w: Wallet, today: string): AdvisorA
       row.creditId && diningIds.has(row.creditId) && w[row.cardId].selected
     );
     const total = rows.reduce((sum, row) =>
-      sum + (row.creditCents ?? (row.signedCents < 0 ? -row.signedCents : 0)), 0);
+      sum + creditMovement(row), 0);
     const paragraphs = rows.length
       ? [`Your recorded dining-related credits total ${formatUsd(total)} in ${today.slice(0, 4)}, across ${rows.length} transaction${rows.length === 1 ? "" : "s"}.`]
       : [`I don't see any recorded dining-related credits for ${today.slice(0, 4)} in this wallet.`];

@@ -1,4 +1,7 @@
 // Versioned, validated wallet schema. Stored only in this browser's localStorage.
+import { demoWallet } from './demo';
+import { matchPostedBenefit, type Activity } from './statement-credits';
+export { demoWallet, DEMO_ACCOUNT } from './demo';
 import { z } from "zod";
 import { addDays, addYears, isValidIsoDate, yearOf } from "../engine/dates";
 import type { EngineWallet } from "../engine/rank";
@@ -24,6 +27,7 @@ export const eventSchema = z.object({
 export type ImportedEvent = z.infer<typeof eventSchema>;
 
 export const walletSchema = z.object({
+  demoAsOf: isoDate.optional(),
   amex_platinum: z.object({
     selected: z.boolean(),
     cppHundredths: cpp,
@@ -43,7 +47,7 @@ export const walletSchema = z.object({
   }),
   events: z.array(eventSchema).max(10_000),
   credits: z.record(z.string(), z.object({ usedCents: cents, periodKey: z.string().max(40), confirmedOn: isoDate })).optional(),
-  history: z.array(z.object({ id: z.string().min(1).max(600), cardId: z.enum(["amex_platinum", "chase_sapphire_reserve"]), date: isoDate, description: z.string().max(200), signedCents: z.number().int().min(-100_000_000_00).max(100_000_000_00), type: z.string().max(80), creditId: z.string().max(80).optional(), points: z.number().int().min(0).optional(), creditCents: cents.optional() })).max(100_000).optional(),
+  history: z.array(z.object({ id: z.string().min(1).max(600), cardId: z.enum(["amex_platinum", "chase_sapphire_reserve"]), date: isoDate, description: z.string().max(200), signedCents: z.number().int().min(-100_000_000_00).max(100_000_000_00), type: z.string().max(80), category: z.string().max(100).optional(), creditId: z.string().max(80).optional(), account: z.string().max(40).optional(), points: z.number().int().optional(), creditCents: cents.optional() })).max(100_000).optional(),
 });
 export type Wallet = z.infer<typeof walletSchema>;
 
@@ -55,22 +59,6 @@ export const storeSchema = z.object({
 });
 export type Store = z.infer<typeof storeSchema>;
 export type ProfileId = Store["active"];
-
-export const DEMO_ACCOUNT = "Synthetic demo ••0000";
-
-/** Synthetic demo: $30 confirmed Chase credit as of 10 days ago, benefit year began 60 days ago. */
-export function demoWallet(today: string): Wallet {
-  return {
-    amex_platinum: { selected: true, cppHundredths: 100, cap: { status: "known", openingUsedCents: 0, asOf: addDays(today, -10), year: yearOf(today) } },
-    chase_sapphire_reserve: {
-      selected: true,
-      cppHundredths: 100,
-      account: DEMO_ACCOUNT,
-      credit: { status: "confirmed", openingRemainingCents: 3_000, asOf: addDays(today, -10), benefitYearStart: addDays(today, -60) },
-    },
-    events: [],
-  };
-}
 
 export function emptyPersonalWallet(): Wallet {
   return {
@@ -88,7 +76,10 @@ export function loadStore(raw: string | null, today: string): { store: Store; wa
   if (!raw) return { store: defaultStore(today), warning: null };
   try {
     const parsed = storeSchema.safeParse(JSON.parse(raw));
-    if (parsed.success) return { store: parsed.data, warning: null };
+    if (parsed.success) {
+      for (const wallet of [parsed.data.demo,parsed.data.personal]) recordBenefits(wallet.history || [],wallet);
+      return { store: parsed.data, warning: null };
+    }
   } catch {
     /* fall through */
   }
@@ -116,6 +107,7 @@ export function parseWalletExport(text: string): { ok: true; wallet: Wallet } | 
     const issue = r.error.issues[0];
     return { ok: false, error: `Not a valid Card Compass wallet file${issue ? ` (${issue.path.join(".") || "root"}: ${issue.message})` : ""}.` };
   }
+  recordBenefits(r.data.wallet.history || [],r.data.wallet);
   return { ok: true, wallet: r.data.wallet };
 }
 
@@ -138,11 +130,37 @@ export function airfareEventsApplied(w: Wallet): ImportedEvent[] {
   return w.events.filter((e) => e.kind === "airfare" && e.cardId === "amex_platinum" && e.date > asOf && yearOf(e.date) === year);
 }
 
+export function recordBenefits(rows: Activity[], wallet: Wallet) {
+  for (const row of rows) {
+    const matched = row.creditId ?? matchPostedBenefit(row);
+    if (!matched) continue;
+    row.creditId = matched;
+    if (row.creditId === 'travel' && row.creditCents === undefined) row.account ??= wallet.chase_sapphire_reserve.account;
+  }
+}
+
 export function chaseRemainingCents(w: Wallet): number | null {
-  const c = w.chase_sapphire_reserve.credit;
+  const card = w.chase_sapphire_reserve, c = card.credit;
   if (c.status !== "confirmed") return null;
-  const used = creditEventsApplied(w).reduce((s, e) => s + e.amountCents, 0);
-  return Math.max(0, c.openingRemainingCents - used);
+  const events = creditEventsApplied(w);
+  let used = events.reduce((s,e) => s + e.amountCents, 0);
+  // Older backups can represent a single posting in both events and statement history.
+  // Consume matches one at a time so two genuine identical postings still count twice.
+  const key = (date: string, amount: number, label: string) => JSON.stringify([date, amount, label.trim().toLowerCase()]);
+  const existing = new Map<string, number>();
+  for (const e of events) {
+    const k = key(e.date,e.amountCents,e.description);
+    existing.set(k,(existing.get(k) ?? 0) + 1);
+  }
+  const end = addYears(c.benefitYearStart,1);
+  for (const r of w.history || []) {
+    if (r.cardId !== 'chase_sapphire_reserve' || r.creditId !== 'travel' || r.creditCents !== undefined ||
+        r.account !== card.account || r.date <= c.asOf || r.date < c.benefitYearStart || r.date >= end) continue;
+    const k = key(r.date,-r.signedCents,r.description), count = existing.get(k) ?? 0;
+    if (count) existing.set(k,count-1);
+    else used -= r.signedCents;
+  }
+  return Math.max(0, Math.min(30000, c.openingRemainingCents - used));
 }
 
 export function amexUsedCents(w: Wallet): number | null {

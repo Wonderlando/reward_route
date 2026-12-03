@@ -12,6 +12,9 @@ export interface NormalizedRow {
   signedCents: number | null; // + charge, − credit
   type: string; // issuer type column when present
   reference: string;
+  category: string;
+  points?: number;
+  creditCents?: number;
   error: string | null;
 }
 
@@ -36,41 +39,69 @@ export function detectAdapter(header: readonly string[]): Adapter | null {
   return null;
 }
 
-export function normalizeRows(adapter: Adapter, rows: readonly string[][]): NormalizedRow[] {
-  const header = (rows[0] ?? []).map(norm);
-  const col = (name: string) => header.indexOf(name);
-  const dateCol = adapter.format === "chase_activity" ? col("transaction date") : col("date");
-  const postCol = col("post date");
-  const descCol = col("description");
-  const amtCol = col("amount");
-  const typeCol = col("type");
-  const refCol = col("reference");
-  const out: NormalizedRow[] = [];
-  rows.slice(1).forEach((r, idx) => {
-    const line = idx + 2;
-    if (r.length !== header.length) {
-      out.push({ line, date: null, description: r.join(",").slice(0, 80), signedCents: null, type: "", reference: "", error: `Expected ${header.length} columns, found ${r.length}.` });
-      return;
-    }
-    const rawDate = adapter.format === "chase_activity" && postCol >= 0 ? (r[postCol] ?? "") : (r[dateCol] ?? "");
-    const date = parseFlexibleDate(rawDate);
-    const amount = parseSignedCents(r[amtCol] ?? "");
-    const description = (r[descCol] ?? "").trim();
-    let error: string | null = null;
-    if (!date) error = `Invalid date "${rawDate}".`;
-    else if (amount === null) error = `Invalid amount "${r[amtCol] ?? ""}".`;
-    else if (amount === 0) error = "Zero amount.";
+export interface StatementColumns {
+  date: number;
+  description: number;
+  amount?: number;
+  chargeSign?: "positive" | "negative";
+  debit?: number;
+  credit?: number;
+  type?: number;
+  reference?: number;
+  category?: number;
+  points?: number;
+  appliedCredit?: number;
+}
+
+export function issuerColumns(adapter: Adapter, header: readonly string[]): StatementColumns {
+  const names = header.map(norm);
+  const find = (...aliases: string[]) => aliases.map(a => names.indexOf(a)).find(i => i >= 0);
+  const chase = adapter.format === "chase_activity";
+  return {
+    date: chase ? find("post date", "transaction date")! : find("date")!,
+    description: find("description")!, amount: find("amount")!,
+    chargeSign: chase ? "negative" : "positive",
+    type: find("type"), reference: find("reference"), category: find("category"),
+    points: find("points earned", "rewards points", "points"),
+    appliedCredit: find("benefit credit applied", "statement credit applied"),
+  };
+}
+
+function amountInCents(columns: StatementColumns, cells: readonly string[]) {
+  if (columns.amount !== undefined) {
+    const value = parseSignedCents(cells[columns.amount] ?? "");
+    return value === null ? null : columns.chargeSign === "negative" ? -value : value;
+  }
+  const debit = (cells[columns.debit!] ?? "").trim(), credit = (cells[columns.credit!] ?? "").trim();
+  const charge = debit ? parseSignedCents(debit) : 0, refund = credit ? parseSignedCents(credit) : 0;
+  if (charge === null || refund === null || charge < 0 || refund < 0 || (charge && refund)) return null;
+  return charge - refund;
+}
+
+export function normalizeColumns(columns: StatementColumns, rows: readonly string[][]): NormalizedRow[] {
+  return rows.slice(1).map((cells, i) => {
+    const value = (index?: number) => index === undefined ? "" : (cells[index] ?? "").trim();
+    const date = parseFlexibleDate(value(columns.date));
+    const signedCents = amountInCents(columns, cells);
+    const description = value(columns.description);
+    const optional = (i?: number) => /^(?:n\/a|null|[-—–])$/i.test(value(i)) ? "" : value(i);
+    const rawPoints = optional(columns.points), rawCredit = optional(columns.appliedCredit);
+    const points = rawPoints ? Number(rawPoints.replace(/,/g, "")) : undefined;
+    const applied = rawCredit ? parseSignedCents(rawCredit) : null;
+    let error = null;
+    if (cells.length !== rows[0].length) error = `Expected ${rows[0].length} columns, found ${cells.length}.`;
+    else if (!date) error = `Invalid date "${value(columns.date)}".`;
+    else if (signedCents === null || Math.abs(signedCents) > 10_000_000_000) error = "Invalid transaction amount.";
+    else if (!signedCents) error = "Zero amount.";
     else if (!description) error = "Missing description.";
-    const signed = amount === null ? null : adapter.format === "chase_activity" ? -amount : amount;
-    out.push({
-      line,
-      date,
-      description,
-      signedCents: signed,
-      type: typeCol >= 0 ? (r[typeCol] ?? "").trim() : "",
-      reference: refCol >= 0 ? (r[refCol] ?? "").trim() : "",
-      error,
-    });
+    else if (rawPoints && (!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(rawPoints) || !Number.isSafeInteger(points))) error = "Invalid earned points.";
+    else if (rawCredit && (applied === null || applied < 0 || applied > 10_000_000_000)) error = "Invalid applied credit.";
+    return {line: i + 2, date, signedCents, description, type: value(columns.type),
+      reference: value(columns.reference), category: value(columns.category), points,
+      creditCents: signedCents !== null && signedCents > 0 && applied !== null && applied > 0 ? applied : undefined, error};
   });
-  return out;
+}
+
+export function normalizeRows(adapter: Adapter, rows: readonly string[][]): NormalizedRow[] {
+  return normalizeColumns(issuerColumns(adapter, rows[0] ?? []), rows);
 }

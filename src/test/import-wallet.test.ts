@@ -126,8 +126,10 @@ describe("applying imports to the wallet", () => {
     assert.equal(chaseRemainingCents(applyAll(demoWallet(TODAY), csv).wallet), 0);
   });
   it("Amex airfare imports add to cap usage after the as-of date", () => {
-    const after = applyAll(demoWallet(TODAY), sampleAmexCsv(TODAY)).wallet;
-    assert.equal(amexUsedCents(after), 21240);
+    const before = demoWallet(TODAY);
+    before.amex_platinum.cap = {status:"known", openingUsedCents:9000, asOf:"2026-06-01", year:2026};
+    const after = applyAll(before, sampleAmexCsv(TODAY)).wallet;
+    assert.equal(amexUsedCents(after), 30240);
   });
   it("respects only selected rows", () => {
     const w = demoWallet(TODAY);
@@ -186,7 +188,7 @@ describe("advisor tools", () => {
     const answer = askAdvisor("how much have I saved on dining this year", wallet, TODAY);
     assert.equal(answer.kind, "info");
     assert.match(answer.paragraphs[0]!, /\$45\.00/);
-    assert.match(askAdvisor("how much have I saved on dining this year", demoWallet(TODAY), TODAY).paragraphs[0]!, /don't see/);
+    assert.match(askAdvisor("how much have I saved on dining this year", emptyPersonalWallet(), TODAY).paragraphs[0]!, /don't see/);
   });
   it("answers the demo question with the deterministic ranking and citations", () => {
     const a = askAdvisor("Which card for a $400 flight?", demoWallet(TODAY), TODAY);
@@ -206,5 +208,277 @@ describe("advisor tools", () => {
   it("reads the remaining credit from the wallet", () => {
     const a = askAdvisor("How much travel credit do I have left?", demoWallet(TODAY), TODAY);
     assert.match(a.paragraphs[0], /\$30\.00/);
+  });
+});
+
+import { CREDITS } from '@/lib/credits';
+import { matchPostedBenefit, benefitUsage, type Activity } from '@/lib/wallet/statement-credits';
+import { recordBenefits } from '@/lib/wallet/schema';
+
+describe('statement-driven demo balances', () => {
+  const day = '2026-12-03';
+  const digital = CREDITS.find(b => b.id === 'digital')!;
+  function posting(description: string, signedCents: number, date = day): Activity {
+    return { id: description+date, cardId:'amex_platinum', description, signedCents, date, type:'Adjustment' };
+  }
+  it('reproduces YTD activity on the same date including leap day and January 1', () => {
+    for (const date of [day,'2028-02-29','2027-01-01']) {
+      const w=demoWallet(date), rows=w.history!;
+      assert.deepEqual(w,demoWallet(date));
+      assert.equal(new Set(rows.map(r=>r.id)).size,rows.length);
+      assert.ok(rows.every(r=>r.date<=date && r.date.slice(0,4)===date.slice(0,4)));
+      assert.equal(parseWalletExport(exportWallet(w,'demo',date)).ok,true);
+    }
+  });
+  it('retains identical purchases and missing points while reconciling a return and recapture', () => {
+    const w=demoWallet(day), apparel=CREDITS.find(b=>b.id==='lululemon')!;
+    assert.ok(w.history!.length>200);
+    assert.equal(w.history!.filter(r=>r.description==='Davis Square Coffee Window').length,2);
+    assert.equal(w.history!.find(r=>r.description.includes('PAPER TRAIL'))!.points,undefined);
+    assert.equal(benefitUsage(w,apparel,day)?.usedCents,0);
+    assert.equal(benefitUsage(w,digital,day)?.usedCents,1899);
+    assert.equal(chaseRemainingCents(w),3000);
+  });
+  it('separates issuer postings from ordinary returns, opposite-card labels, pending credits, and payments', () => {
+    assert.equal(matchPostedBenefit(posting('AMEX Digital Entertainment Refund',-900)),'digital');
+    assert.equal(matchPostedBenefit(posting('Amex Resy Credit Reversal',765)),'resy');
+    for (const row of [posting('Walmart+ merchant refund',-1295),posting('Walmart+ Credit',1295),
+      posting('TRAVEL CREDIT $300/YEAR',-3000), {...posting('Amex Resy Credit',-2000),type:'Payment'},
+      posting('Pending Amex Resy Credit',-2000)]) assert.equal(matchPostedBenefit(row),undefined);
+  });
+  it('uses only current-period postings after any balance confirmed by the user', () => {
+    const wallet=emptyPersonalWallet();
+    wallet.credits={digital:{periodKey:'2026-12-01',usedCents:500,confirmedOn:'2026-12-01'}};
+    wallet.history=[posting('Amex Digital Entertainment Credit',-1000,'2026-11-30'),
+      posting('Amex Digital Entertainment Credit',-500,'2026-12-01'),
+      posting('Amex Digital Entertainment Credit',-1000,'2026-12-02'),
+      posting('Amex Digital Entertainment Credit Reversal',450)];
+    recordBenefits(wallet.history,wallet);
+    assert.equal(benefitUsage(wallet,digital,day)?.usedCents,1050);
+    assert.equal(benefitUsage(wallet,digital,'2027-01-01'),undefined);
+  });
+  it('nets a Chase posting and reversal once even with overlapping legacy events', () => {
+    const w=demoWallet(day);
+    const credit={...posting('TRAVEL CREDIT $300/YEAR',-3000),cardId:'chase_sapphire_reserve' as const};
+    const reversal={...credit,id:'reverse',description:'TRAVEL CREDIT REVERSAL',signedCents:1100};
+    recordBenefits([credit,reversal],w);
+    w.history!.push(credit,reversal);
+    w.events.push({id:'old',cardId:credit.cardId,kind:'travel_credit',date:day,amountCents:3000,
+      description:credit.description,account:w.chase_sapphire_reserve.account,importedOn:day});
+    assert.equal(chaseRemainingCents(w),1100);
+    assert.equal(chaseRemainingCents(loadStore(JSON.stringify({...defaultStore(day),demo:w}),day).store.demo),1100);
+  });
+});
+
+import {ingestStatement, mergeImportedHistory} from '@/lib/csv/ingest-statement';
+import {creditMovement} from '@/lib/wallet/statement-credits';
+
+describe('statement recognition and ingestion', () => {
+  const input = (csv: string) => new File([csv], 'activity.csv');
+  const csv = 'Card product,Posted on,Merchant,Debit,Credit,Points earned,Kind,Benefit applied,Category\n' +
+    'Chase Sapphire Reserve,05/01/2026,PRIVATE MERCHANT,12.45,,24,Purchase,2.50,Dining\n' +
+    'Chase Sapphire Reserve,05/02/2026,PRIVATE MERCHANT,,1.25,—,Refund,,Dining';
+  const map = {kind:'credit_card_activity', card:'chase_sapphire_reserve', date:1,description:2,debit:3,credit:4,points:5,type:6,appliedCredit:7,category:8};
+  function mock(provider:string, response:unknown, requests:string[] = []) {
+    return {provider, key:'test-key',model:'test-model',fetcher:async (_url:string, r:RequestInit)=>{
+      const body=String(r.body);requests.push(body);
+      const text=JSON.stringify(response);
+      return {ok:true,json:async()=>provider === 'parley' ? {choices:[{message:{content:text}}]} :
+        provider === 'gemini' ? {candidates:[{content:{parts:[{text}]}}]} : {output:[{content:[{type:'output_text',text}]}]}};
+    }};
+  }
+  for (const provider of ['openai','parley','gemini']) {
+    it('verifies and maps with one '+provider+' request and serves the saved rows to the advisor', async()=>{
+      const calls:string[]=[];
+      const result=await ingestStatement(input(csv),TODAY,mock(provider,map,calls));
+      assert.equal(calls.length,1);
+      assert.doesNotMatch(calls[0], /PRIVATE MERCHANT|12\.45|05\/01\/2026/);
+      assert.deepEqual(result.errors,[]);
+      assert.deepEqual(result.rows.map(r=>[r.signedCents,r.points,r.category,creditMovement(r)]),[[1245,24,'Dining',250],[-125,undefined,'Dining',0]]);
+      const wallet=emptyPersonalWallet();
+      wallet.history=mergeImportedHistory([],result.rows).history;
+      const saved=parseWalletExport(exportWallet(wallet,'personal',TODAY));
+      assert.ok(saved.ok);
+      const requests:any[]=[];
+      const inquiry=await runModelAgent({provider:'parley',key:'test-key',model:'test-model',wallet:saved.wallet,today:TODAY,
+        conversation:[{role:'user',paragraphs:['What points did the merchant earn?']}],
+        fetcher:async (_url:string,r:RequestInit)=>{
+          requests.push(JSON.parse(String(r.body)));
+          return {ok:true,json:async()=>({choices:[{message:requests.length===1?
+            {role:'assistant',tool_calls:[{id:'t',function:{name:'search_transactions',arguments:JSON.stringify({start_date:'2026-01-01',end_date:TODAY,card:'all'})}}]} :
+            {content:'24 reported points'} }]})};
+        }});
+      assert.equal(inquiry.trace[0].result.total_recorded_points,24);
+      assert.equal(inquiry.trace[0].result.points_missing_count,1);
+      assert.equal(inquiry.trace[0].result.total_recorded_credit_cents,250);
+    });
+  }
+  it('rejects generic CSVs, deposit ledgers and headerless data even with a selected card',async()=>{
+    const calls:string[]=[];
+    for(const bad of [
+      'Date,Description,Amount\n05/01/2026,Groceries,125.00',
+      'SKU,Cardholder,Amount\n123,Someone,19.90',
+      'Account Type,Date,Description,Amount,Card Member\nChecking,05/01/2026,Lunch,13.50',
+      '05/01/2026,Someone,5.00\n05/01/2026,Other,8.00',
+    ]) await assert.rejects(ingestStatement(input(bad),TODAY,mock('parley',map,calls),'amex_platinum'));
+    assert.equal(calls.length,0);
+  });
+  it('fails closed on a negative, uncertain or malformed provider classification even for a known issuer',async()=>{
+    for (const result of [{kind:'other'},{kind:'uncertain'},{date:0},{...map,date:44},{...map,date:2}])
+      await assert.rejects(ingestStatement(input(sampleChaseCsv(TODAY)),TODAY,mock('parley',result)));
+  });
+  const offline = {provider:'parley', key:'test-key', model:'test-model', fetcher:async () => {throw new TypeError('Failed to fetch')}};
+  it('previews standard Amex and Chase activity during a browser fetch failure', async () => {
+    const amex = 'Date,Description,Amount,Extended Details,Appears On Your Statement As,Address,City/State,Zip Code,Country,Reference,Category\r\n' +
+      '05/01/2026,Test shop,18.75,,,,,,,ABC,Shopping';
+    for (const statement of [amex, sampleChaseCsv(TODAY)]) {
+      const result = await ingestStatement(input(statement), TODAY, offline);
+      const local = await ingestStatement(input(statement), TODAY);
+      assert.ok(result.rows.length > 0);
+      assert.deepEqual(result.rows, local.rows);
+      assert.match(result.notice, /verified the issuer format locally/);
+      assert.equal(mergeImportedHistory(result.rows, local.rows).added, 0);
+    }
+  });
+  it('requires provider verification for unfamiliar or weakly identified files during an outage', async () => {
+    for (const statement of [csv, 'Date,Description,Amount,Cardholder\n05/01/2026,Test shop,18.75,Sample']) {
+      await assert.rejects(ingestStatement(input(statement), TODAY, offline), /needs an API check/);
+    }
+  });
+  it('preserves cancellation and authentication failures', async () => {
+    const file = input(sampleChaseCsv(TODAY));
+    const abort = new DOMException('Cancelled', 'AbortError');
+    await assert.rejects(ingestStatement(file, TODAY, {...offline,fetcher:async()=>{throw abort}}), {name:'AbortError'});
+    await assert.rejects(ingestStatement(file, TODAY, {...offline,fetcher:async()=>new Response('{}',{status:401})}), /401/);
+  });
+  it('checks actual row contents before accepting an issuer-shaped file',async()=>{
+    await assert.rejects(ingestStatement(input('Date,Description,Amount,Card Member\nNA,abc,invalid,abc'),TODAY),/Most rows/);
+  });
+  it('preserves offline issuer imports, legacy IDs, missing fields and matching credits on reupload',async()=>{
+    const simple=await ingestStatement(input(sampleChaseCsv(TODAY)),TODAY);
+    const amex=await ingestStatement(input(sampleAmexCsv(TODAY)),TODAY);
+    assert.equal(amex.rows.length,3);
+    assert.equal(simple.rows.length,6);
+    const wallet=emptyPersonalWallet();recordBenefits(simple.rows,wallet);
+    assert.equal(simple.rows.filter(r=>r.creditId==='travel').length,1);
+    const richer=sampleChaseCsv(TODAY).trimEnd().split('\r\n').map((line,i)=>line+(i?',0':',Points Earned')).join('\n');
+    const enriched=await ingestStatement(input(richer),TODAY);
+    const merged=mergeImportedHistory(simple.rows,enriched.rows);
+    assert.equal(merged.added,0);
+    assert.equal(merged.updated,6);
+    assert.equal(mergeImportedHistory(merged.history,enriched.rows).changed.length,0);
+  });
+});
+
+import {Readable} from 'node:stream';
+import {createAppServer} from '../../scripts/server.js';
+import {testModelConnection} from '@/lib/advisor/provider';
+
+describe('local provider connection', () => {
+  async function relay(fetcher:typeof fetch, origin='http://127.0.0.1:8000', {host='127.0.0.1:8000',localOnly=true}={}) {
+    const server = createAppServer({fetcher,localOnly});
+    const request = Readable.from([Buffer.from(JSON.stringify({model:'test-model',messages:[{role:'user',content:'Hi'}]}))]) as any;
+    Object.assign(request,{method:'POST',url:'/api/model/parley',headers:{
+      host,origin,'content-type':'application/json',authorization:'Bearer test-only-key'}});
+    return new Promise<{status:number,body:any}>(resolve=>{
+      let status=0;
+      server.emit('request',request,{
+        writeHead(code:number){status=code},
+        end(body:string){resolve({status,body:JSON.parse(body)})},
+      });
+    });
+  }
+  it('forwards Parley requests to the fixed endpoint with authorization',async()=>{
+    const result = await relay(async (url,options)=>{
+      assert.equal(url,'https://parley.api.mit.edu/v1/chat/completions');
+      assert.equal((options!.headers as any).Authorization,'Bearer test-only-key');
+      assert.equal(JSON.parse(String(options!.body)).model,'test-model');
+      return new Response(JSON.stringify({choices:[{message:{content:'Hi'}}]}));
+    });
+    assert.equal(result.status,200);
+    assert.equal(result.body.choices[0].message.content,'Hi');
+  });
+  it('rejects requests from other websites before forwarding',async()=>{
+    const result=await relay(async()=>{throw Error('Must not forward')},'https://example.org');
+    assert.equal(result.status,403);
+  });
+  it('supports Railway HTTPS origins while rejecting other origins and public hosts in local mode',async()=>{
+    const host='card-compass.up.railway.app';
+    const fetcher=async()=>new Response(JSON.stringify({choices:[{message:{content:'OK'}}]}));
+    assert.equal((await relay(fetcher,'https://'+host,{host,localOnly:false})).status,200);
+    assert.equal((await relay(fetcher,'https://other.example',{host,localOnly:false})).status,403);
+    assert.equal((await relay(fetcher,'https://'+host,{host,localOnly:true})).status,403);
+  });
+  it('returns a useful connection diagnostic for DNS errors',async()=>{
+    const result=await relay(async()=>{throw Object.assign(new Error('Failed'),{cause:{code:'ENOTFOUND'}})});
+    assert.equal(result.status,502);
+    assert.match(result.body.error.message,/resolve the provider address/);
+  });
+  it('tests the configured model through the local route and rejects an empty reply',async()=>{
+    (globalThis as any).__CARD_COMPASS_LOCAL_API__=true;
+    try {
+      const connection={provider:'parley',key:'test',model:'test-model',fetcher:async (url:string,r:RequestInit)=>{
+        assert.equal(url,'/api/model/parley');
+        assert.equal(JSON.parse(String(r.body)).model,'test-model');
+        return new Response(JSON.stringify({choices:[{message:{content:'OK'}}]}));
+      }};
+      await testModelConnection(connection);
+      await assert.rejects(testModelConnection({...connection,fetcher:async()=>new Response('{}')}),/empty response/);
+    } finally {delete (globalThis as any).__CARD_COMPASS_LOCAL_API__}
+  });
+});
+
+import {spendingSummary,spendingCategory} from '@/lib/advisor/spending';
+
+describe('category spending totals',()=>{
+  const date='2026-05-01', cardId='amex_platinum' as const;
+  const row=(id:string,signedCents:number,category?:string,type='Purchase')=>({
+    id,cardId,date,description:'Sarma',signedCents,type,category,
+  });
+  it('counts opaque merchant names across every row, nets refunds and excludes payments and issuer benefits',()=>{
+    const w=emptyPersonalWallet();
+    w.history=[
+      ...Array.from({length:65},(_,i)=>row(String(i),1000,'Restaurant-Restaurant')),
+      row('groceries',2000,'Merchandise & Supplies-Groceries'),
+      row('return',-1000,'Restaurant-Restaurant','Refund'),
+      row('autopay',-50000,undefined,'Payment'),
+      {...row('benefit',-3000,'Restaurant-Restaurant','Adjustment'),creditId:'resy'},
+      row('missing',500),
+      row('unrecognized',700,'Foreign category'),
+    ];
+    const args={start_date:'2025-12-03',end_date:'2026-12-03',card:'all',categories:['dining','groceries']};
+    const summary=spendingSummary(w,args);
+    assert.equal(summary.charges_cents,67000);
+    assert.equal(summary.refunds_and_other_credits_cents,1000);
+    assert.equal(summary.net_spending_cents,66000);
+    assert.equal(summary.transaction_count,67);
+    assert.equal(summary.excluded_payment_and_benefit_count,2);
+    assert.equal(summary.uncategorized_in_period.net_spending_cents,500);
+    assert.equal(summary.by_card.find(c=>c.card==='chase_sapphire_reserve').imported_rows_in_period,0);
+    assert.equal(summary.imported_history_range.start,date);
+    assert.equal(spendingCategory(row('overlap',200,'Food & Drink-Grocery Stores')),'groceries');
+    assert.equal(spendingSummary(w,{...args,categories:[]}).net_spending_cents,67200);
+    w.amex_platinum.selected=false;
+    assert.equal(spendingSummary(w,args).net_spending_cents,0);
+    assert.match(spendingSummary(w,{...args,start_date:'2026-02-30'}).error,/valid/);
+  });
+  it('passes category totals and coverage to the model through the normal advisor loop',async()=>{
+    const w=emptyPersonalWallet();
+    w.history=[row('1',12345,'Restaurant-Restaurant'),row('2',5000,'Groceries')];
+    const requests:any[]=[];
+    const result=await runModelAgent({provider:'parley',key:'test',model:'test-model',wallet:w,today:'2026-12-03',
+      conversation:[{role:'user',paragraphs:['How much did I spend on food in the past year?']}],
+      fetcher:async(_url:string,r:RequestInit)=>{
+        const body=JSON.parse(String(r.body));requests.push(body);
+        assert.match(body.messages[0].content,/always call summarize_spending/);
+        const tool=body.tools.find(t=>t.function.name==='summarize_spending');
+        assert.ok(tool.function.parameters.properties.categories);
+        return new Response(JSON.stringify({choices:[{message:requests.length===1
+          ? {role:'assistant',tool_calls:[{id:'sum',function:{name:'summarize_spending',arguments:JSON.stringify({start_date:'2025-12-03',end_date:'2026-12-03',card:'all',categories:['dining','groceries']})}}]}
+          : {content:'Recorded net food spending was $173.45.'}}]}));
+      }});
+    assert.equal(result.trace[0].name,'summarize_spending');
+    assert.equal(result.trace[0].result.net_spending_cents,17345);
+    assert.equal(JSON.parse(requests[1].messages.at(-1).content).by_category.length,2);
   });
 });
