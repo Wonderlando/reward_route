@@ -20,7 +20,8 @@ const root = fileURLToPath(docs);
 export function createAppServer({fetcher = fetch, localOnly = true} = {}) {
   return createServer(async (request, response) => {
     const send = (status, body, type = 'application/json') => {
-      response.writeHead(status, {'Content-Type':type, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff'});
+      response.writeHead(status, {'Content-Type':type, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff',
+        'X-Frame-Options':'DENY', 'Content-Security-Policy':"frame-ancestors 'none'"});
       response.end(request.method === 'HEAD' ? undefined : type === 'application/json' ? JSON.stringify(body) : body);
     };
     try {

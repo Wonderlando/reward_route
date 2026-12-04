@@ -430,6 +430,16 @@ describe('local provider connection', () => {
     assert.equal((await relay(fetcher,'https://other.example',{host,localOnly:false})).status,403);
     assert.equal((await relay(fetcher,'https://'+host,{host,localOnly:true})).status,403);
   });
+  it('forbids other sites from framing the app',async()=>{
+    const server=createAppServer({localOnly:false});
+    const request=Readable.from([]) as any;
+    Object.assign(request,{method:'HEAD',url:'/health',headers:{host:'card-compass.up.railway.app'}});
+    const headers=await new Promise<Record<string,string>>(resolve=>{
+      server.emit('request',request,{writeHead(_code:number,h:Record<string,string>){resolve(h)},end(){}});
+    });
+    assert.equal(headers['X-Frame-Options'],'DENY');
+    assert.equal(headers['Content-Security-Policy'],"frame-ancestors 'none'");
+  });
   it('returns a useful connection diagnostic for DNS errors',async()=>{
     const result=await relay(async()=>{throw Object.assign(new Error('Failed'),{cause:{code:'ENOTFOUND'}})});
     assert.equal(result.status,502);
