@@ -198,3 +198,38 @@ describe("purity and validation", () => {
     assert.equal(validatePurchase({ amountCents: 1.5, category: "other", date: T }).ok, false);
   });
 });
+
+describe("booking channel (red-team advisor cases)", () => {
+  const none = wallet({ credit: { status: "confirmed", remainingCents: 0, asOf: "2026-06-05", benefitYearStart: "2026-04-16" } });
+  const points = (r: ReturnType<typeof recommend>) => Object.fromEntries(r.outcomes.map((o) => [o.cardId, o.points]));
+  it("a third-party (Expedia) flight earns 1X on both cards", () => {
+    const r = recommend(none, { amountCents: 120000, category: "airfare", date: T, bookingChannel: "third_party" });
+    assert.deepEqual(points(r), { amex_platinum: 1200, chase_sapphire_reserve: 1200 });
+    assert.equal(r.status, "tie");
+  });
+  it("a prepaid hotel through American Express Travel earns Amex 5X and Chase 1X", () => {
+    const r = recommend(none, { amountCents: 150000, category: "hotel", date: T, bookingChannel: "amex_travel" });
+    assert.equal(r.winner, "amex_platinum");
+    assert.deepEqual(points(r), { amex_platinum: 7500, chase_sapphire_reserve: 1500 });
+  });
+  it("Chase Travel bookings earn Chase 8X and Amex 1X", () => {
+    const r = recommend(none, { amountCents: 50000, category: "hotel", date: T, bookingChannel: "chase_travel" });
+    assert.deepEqual(points(r), { amex_platinum: 500, chase_sapphire_reserve: 4000 });
+  });
+  it("Amex Travel flights count toward the 5X airfare cap", () => {
+    const r = recommend(wallet({ cap: { status: "known", usedCents: 49_990_000, year: 2026 } }), { amountCents: 20000, category: "airfare", date: T, bookingChannel: "amex_travel" });
+    assert.equal(points(r).amex_platinum, 500 + 100);
+  });
+  it("the channel does not change dining or everyday rates, and direct stays the default", () => {
+    assert.deepEqual(points(recommend(none, { amountCents: 9000, category: "dining", date: T, bookingChannel: "third_party" })), { amex_platinum: 90, chase_sapphire_reserve: 270 });
+    assert.deepEqual(points(recommend(none, { amountCents: 25000, category: "hotel", date: T })), { amex_platinum: 250, chase_sapphire_reserve: 1000 });
+  });
+  it("$9,000 direct United fare with a full $300 credit: Chase $648 beats Amex $450", () => {
+    const r = recommend(wallet({ credit: { status: "confirmed", remainingCents: 30000, asOf: "2026-06-05", benefitYearStart: "2026-04-16" } }), air(900000));
+    assert.equal(r.winner, "chase_sapphire_reserve");
+    assert.deepEqual(r.outcomes.map((o) => o.netBenefitCents), [64800, 45000]);
+  });
+  it("rejects an unknown booking channel", () => {
+    assert.equal(validatePurchase({ amountCents: 100, category: "hotel", date: T, bookingChannel: "kayak" as never }).ok, false);
+  });
+});

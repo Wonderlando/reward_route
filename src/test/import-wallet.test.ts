@@ -600,3 +600,17 @@ describe('red-team credit balance cases', () => {
     assert.equal(benefitUsage(w, benefit('resy'), '2026-12-04')?.usedCents, 10000);
   });
 });
+
+describe('red-team advisor cases', () => {
+  const reply = (...messages: unknown[]) => { let i = 0; return async () => ({ ok: true, json: async () => ({ choices: [messages[Math.min(i++, messages.length - 1)]] }) }); };
+  const ask = (fetcher: unknown, question = 'Which card?') => runModelAgent({ provider: 'parley', key: 'k', model: 'm', wallet: demoWallet(TODAY), today: TODAY, conversation: [{ role: 'user', paragraphs: [question] }], fetcher });
+  it('explains a content-filter refusal instead of blaming the model ID', async () => {
+    await assert.rejects(ask(reply({ message: { content: null }, finish_reason: 'content_filter' })), (e: Error) => /declined to answer/.test(e.message) && !/model ID/.test(e.message));
+    await assert.rejects(ask(reply({ message: { content: '' }, finish_reason: 'length' })), /cut off/);
+  });
+  it('passes the booking channel to compare_cards', async () => {
+    const call = { message: { role: 'assistant', tool_calls: [{ id: 't', function: { name: 'compare_cards', arguments: JSON.stringify({ amount_cents: 150000, category: 'hotel', booking_channel: 'amex_travel', date: TODAY, travel_eligibility: 'yes' }) } }] } };
+    const result = await ask(reply(call, { message: { content: 'Amex' } }));
+    assert.equal(result.trace[0].result.winner, 'amex_platinum');
+  });
+});

@@ -1,6 +1,6 @@
 // Deterministic, pure ranking engine. Inputs are never mutated; all math is integer cents.
 import { addYears, daysBetween, isValidIsoDate, yearOf } from "./dates";
-import { CARDS, CARD_IDS, type CardId, type Category, SOURCES } from "./catalog";
+import { BOOKING_CHANNELS, CARDS, CARD_IDS, CHANNEL_LABEL, type BookingChannel, type CardId, type Category, SOURCES } from "./catalog";
 import { formatUsd, MAX_PURCHASE_CENTS, pointsFor, pointsToCents } from "./money";
 
 export const STALE_AFTER_DAYS = 45;
@@ -11,6 +11,8 @@ export interface Purchase {
   date: string; // ISO
   /** Whether the user is sure the merchant codes as eligible travel for the Chase credit. */
   travelEligibility?: "yes" | "unknown";
+  /** How airfare or a hotel was booked; defaults to direct. */
+  bookingChannel?: BookingChannel;
 }
 
 export type AmexCap = { status: "known"; usedCents: number; year: number } | { status: "unknown" };
@@ -74,6 +76,7 @@ export function validatePurchase(p: Purchase): ValidationResult {
   else if (p.amountCents > MAX_PURCHASE_CENTS) errors.push(`Amount must be at most ${formatUsd(MAX_PURCHASE_CENTS)}.`);
   if (!isValidIsoDate(p.date)) errors.push("Purchase date is not a valid calendar date.");
   if (!["airfare", "hotel", "dining", "other"].includes(p.category)) errors.push("Unknown purchase category.");
+  if (p.bookingChannel !== undefined && !BOOKING_CHANNELS.includes(p.bookingChannel)) errors.push("Unknown booking channel.");
   return errors.length ? { ok: false, errors } : { ok: true };
 }
 
@@ -82,13 +85,16 @@ export function evaluateCard(cardId: CardId, cppHundredths: number, p: Purchase,
   const lines: Line[] = [];
   let points = 0;
   let creditCents = 0;
-  if (cardId === "amex_platinum" && p.category === "airfare" && def.airfareCap) {
+  const channel = p.bookingChannel ?? "direct";
+  const travel = p.category === "airfare" || p.category === "hotel";
+  // Amex 5X airfare (direct or American Express Travel) shares the annual cap.
+  if (cardId === "amex_platinum" && p.category === "airfare" && def.airfareCap && (channel === "direct" || channel === "amex_travel")) {
     const capped = Math.min(p.amountCents, Math.max(0, a.amexCapRemainingCents));
     const overflow = p.amountCents - capped;
     if (capped > 0) {
       const pts = pointsFor(capped, def.airfareCap.capMultiplier);
       points += pts;
-      lines.push({ label: `${formatUsd(capped)} × ${def.airfareCap.capMultiplier}X direct airfare`, points: pts });
+      lines.push({ label: `${formatUsd(capped)} × ${def.airfareCap.capMultiplier}X airfare ${CHANNEL_LABEL[channel]}`, points: pts });
     }
     if (overflow > 0) {
       const pts = pointsFor(overflow, def.airfareCap.overflowMultiplier);
@@ -102,11 +108,11 @@ export function evaluateCard(cardId: CardId, cppHundredths: number, p: Purchase,
       earning -= creditCents;
       if (creditCents > 0) lines.push({ label: `Travel credit covers ${formatUsd(creditCents)} (earns no points)`, cents: creditCents });
     }
-    const mult = def.multipliers[p.category];
+    const mult = travel && channel !== "direct" ? def.channelMultipliers[channel][p.category as "airfare" | "hotel"] : def.multipliers[p.category];
     if (earning > 0) {
       const pts = pointsFor(earning, mult);
       points += pts;
-      lines.push({ label: `${formatUsd(earning)} × ${mult}X`, points: pts });
+      lines.push({ label: `${formatUsd(earning)} × ${mult}X${travel ? ` ${p.category} ${CHANNEL_LABEL[channel]}` : ""}`, points: pts });
     }
   }
   const pointsValueCents = pointsToCents(points, cppHundredths);

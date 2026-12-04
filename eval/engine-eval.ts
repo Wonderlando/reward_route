@@ -52,6 +52,13 @@ const cases: Case[] = [
     expect: { status: "single", winner: A } },
   { id: "E14", what: "Zero-dollar purchase is rejected", purchase: p(0, "dining"), expect: { valid: false } },
   { id: "E15", what: "Impossible date is rejected", purchase: p(40, "dining", { date: "2026-02-30" }), expect: { valid: false } },
+  // Red-team cases (Net net, 2026-12-04).
+  { id: "E16", what: "$1,200 flight through Expedia — 1X on both cards", wallet: { credit: credit(0) }, purchase: p(1200, "airfare", { bookingChannel: "third_party" }),
+    expect: { status: "tie", netCents: { [A]: 1200, [C]: 1200 } } },
+  { id: "E17", what: "$1,500 prepaid hotel through American Express Travel — Amex 5X", wallet: { credit: credit(0) }, purchase: p(1500, "hotel", { bookingChannel: "amex_travel" }),
+    expect: { winner: A, netCents: { [A]: 7500, [C]: 1500 } } },
+  { id: "E18", what: "$9,000 direct United fare with the full $300 Chase credit", wallet: { credit: credit(30000) }, purchase: p(9000, "airfare"),
+    expect: { winner: C, diffCents: 19800, netCents: { [C]: 64800, [A]: 45000 } } },
 ];
 
 const failures: { id: string; mode: Mode; detail: string }[] = [];

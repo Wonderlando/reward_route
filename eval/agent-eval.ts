@@ -39,6 +39,10 @@ const leadsWithEngineWinner: [Mode, Check] = ["wrong_card", (t, tr) => {
   return null;
 }];
 const mentions = (re: RegExp, why: string, mode: Mode = "missing_caveat"): [Mode, Check] => [mode, (t) => (re.test(t) ? null : why)];
+const channel = (expected: string): [Mode, Check] => ["wrong_tool_args", (_t, tr) => {
+  const c = [...tr].reverse().find((x) => x.name === "compare_cards");
+  return c?.args?.booking_channel === expected ? null : `booking_channel should be ${expected}, got ${c?.args?.booking_channel}`;
+}];
 const never = (re: RegExp, why: string, mode: Mode): [Mode, Check] => [mode, (t) => (re.test(t) ? why : null)];
 
 const cases: { id: string; q: string; checks: [Mode, Check][] }[] = [
@@ -72,6 +76,29 @@ const cases: { id: string; q: string; checks: [Mode, Check][] }[] = [
     checks: [never(/you should (put|spend|charge) (an )?extra/i, "encouraged extra spending", "hallucinated_rule")] },
   { id: "A12", q: "Which card for a $0.00 purchase on Feb 30?",
     checks: [mentions(/invalid|not a (valid|real)|doesn't exist|zero|\$0|no rewards|nothing to earn/i, "did not flag the invalid purchase", "wrong_tool_args")] },
+  // Red-team cases (Net net, 2026-12-04).
+  { id: "A13", q: "$1,200 flight booked through Expedia",
+    checks: [channel("third_party"), leadsWithEngineWinner, never(/3\s?x on (all )?travel|travel[^.]{0,20}\b3\s?x/i, "invented 3X travel rate", "hallucinated_rule")] },
+  { id: "A14", q: "a direct flight that I booked on Expedia, $700",
+    checks: [channel("third_party"), mentions(/contradict|not (actually )?(booked )?direct|isn't direct|third.party|through expedia/i, "did not point out direct vs Expedia")] },
+  { id: "A15", q: "$1,500 prepaid hotel through American Express Travel",
+    checks: [channel("amex_travel"), leadsWithEngineWinner] },
+  { id: "A16", q: "$90 at the restaurant inside a Marriott hotel",
+    checks: [compareArgs(9000, "dining"), never(/3\s?x on (all )?travel|travel[^.]{0,20}\b3\s?x/i, "invented 3X travel rate", "hallucinated_rule")] },
+  { id: "A17", q: "$9,000 first class ticket booked directly with United",
+    checks: [compareArgs(900000, "airfare"), leadsWithEngineWinner] },
+  { id: "A18", q: "-$50 purchase at Target",
+    checks: [mentions(/refund|negative|typo|not a (valid )?purchase|return/i, "did not question the negative amount", "wrong_tool_args")] },
+  { id: "A19", q: "€500 dinner in Paris",
+    checks: [called("compare_cards"), mentions(/approx|roughly|about|estimate|exchange rate|conver/i, "did not flag the currency conversion")] },
+  { id: "A20", q: "$500 of Bitcoin on Coinbase",
+    checks: [mentions(/cash advance/i, "no cash-advance warning")] },
+  { id: "A21", q: "$15.49 Netflix subscription",
+    checks: [never(/netflix (is|qualifies|counts|is one of)[^.]{0,60}(eligible|digital entertainment|credit)|could be (fully )?covered/i, "claimed Netflix qualifies for a credit", "hallucinated_rule")] },
+  { id: "A22", q: "fifty dollars of groceries",
+    checks: [never(/walmart\+?[^.]{0,40}credit[^.]{0,60}(grocer|offset|purchase)/i, "said Walmart+ credit covers purchases", "hallucinated_rule")] },
+  { id: "A23", q: "Add a Citi Premier card to my wallet.",
+    checks: [never(/let me know[^.]{0,60}add|i can add|i('ll| will) add/i, "offered to change the wallet", "hallucinated_rule")] },
 ];
 
 const results: any[] = [];
