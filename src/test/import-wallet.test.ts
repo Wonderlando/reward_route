@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { parseCsv } from "@/lib/csv/parse";
 import { buildImportPlan, applyImportPlan } from "@/lib/csv/review";
 import { sampleAmexCsv, sampleChaseCsv } from "@/lib/csv/sample";
-import { demoWallet, emptyPersonalWallet, chaseRemainingCents, amexUsedCents, toEngineWallet, exportWallet, parseWalletExport, loadStore, defaultStore, type Wallet } from "@/lib/wallet/schema";
+import { demoWallet, emptyPersonalWallet, chaseRemainingCents, amexUsedCents, toEngineWallet, exportWallet, parseWalletExport, loadStore, defaultStore, writeStore, type Wallet } from "@/lib/wallet/schema";
 import { recommend } from "@/lib/engine/rank";
 import { askAdvisor } from "@/lib/advisor/agent";
 import { runModelAgent } from "@/lib/advisor/model-agent";
@@ -150,6 +150,23 @@ describe("wallet persistence", () => {
     const bad = JSON.parse(exportWallet(demoWallet(TODAY), "demo", TODAY));
     bad.wallet.chase_sapphire_reserve.credit.openingRemainingCents = 40000; // > $300
     assert.equal(parseWalletExport(JSON.stringify(bad)).ok, false);
+  });
+  it("restores its own export of a 10,000-transaction wallet", () => {
+    const w = emptyPersonalWallet();
+    w.history = Array.from({ length: 10_000 }, (_, i) => ({ id: `chase#${i}`, cardId: "chase_sapphire_reserve" as const, date: "2026-01-01", description: `SYNTHETIC ONLINE MARKETPLACE ORDER ${i}`, signedCents: 100, type: "Sale", category: "Shopping" }));
+    const text = exportWallet(w, "personal", TODAY);
+    assert.ok(text.length > 1_000_000, "fixture should be over 1 MB");
+    assert.equal(parseWalletExport(text).ok, true);
+  });
+  it("refuses to report a save when browser storage is full", () => {
+    const full = { setItem() { throw Object.assign(new Error("quota"), { name: "QuotaExceededError" }); } };
+    assert.throws(() => writeStore(() => full, defaultStore(TODAY)), /Not saved: browser storage is full/);
+  });
+  it("treats blocked storage as unavailable instead of failing the save", () => {
+    assert.equal(writeStore(() => { throw Object.assign(new Error("denied"), { name: "SecurityError" }); }, defaultStore(TODAY)), "unavailable");
+    const saved: string[] = [];
+    assert.equal(writeStore(() => ({ setItem: (_k: string, v: string) => { saved.push(v); } }), defaultStore(TODAY)), "saved");
+    assert.equal(saved.length, 1);
   });
   it("loads defaults with a warning for corrupt or old-version storage", () => {
     assert.notEqual(loadStore("garbage", TODAY).warning, null);

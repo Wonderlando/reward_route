@@ -86,16 +86,32 @@ export function loadStore(raw: string | null, today: string): { store: Store; wa
   return { store: defaultStore(today), warning: "Saved wallet data was unreadable or from an unsupported version, so defaults were loaded." };
 }
 
+// Writes the store to browser storage. Blocked storage is reported as "unavailable" (the app keeps working
+// in memory); a full quota throws, so callers never report a save that did not happen.
+export function writeStore(getStorage: () => Pick<Storage, "setItem">, value: Store): "saved" | "unavailable" {
+  try {
+    getStorage().setItem(STORAGE_KEY, JSON.stringify(value));
+    return "saved";
+  } catch (error) {
+    const name = (error as { name?: string })?.name;
+    if (name !== "QuotaExceededError" && name !== "NS_ERROR_DOM_QUOTA_REACHED") return "unavailable";
+    const rows = (value.demo.history?.length ?? 0) + (value.personal.history?.length ?? 0);
+    throw Error(`Not saved: browser storage is full (${rows.toLocaleString("en-US")} transactions stored). Export a backup or reset a wallet, then try again.`);
+  }
+}
+
 export const EXPORT_FORMAT = "reward-route-wallet";
+// Browser storage holds roughly 5 MB, so any wallet the app can keep exports well under this limit.
+export const MAX_BACKUP_BYTES = 10_000_000;
 
 export function exportWallet(w: Wallet, profile: ProfileId, today: string): string {
-  return JSON.stringify({ format: EXPORT_FORMAT, version: SCHEMA_VERSION, profile, exportedOn: today, wallet: w }, null, 2);
+  return JSON.stringify({ format: EXPORT_FORMAT, version: SCHEMA_VERSION, profile, exportedOn: today, wallet: w });
 }
 
 const exportSchema = z.object({ format: z.literal(EXPORT_FORMAT), version: z.literal(SCHEMA_VERSION), wallet: walletSchema });
 
 export function parseWalletExport(text: string): { ok: true; wallet: Wallet } | { ok: false; error: string } {
-  if (text.length > 2_000_000) return { ok: false, error: "File is too large (limit 2 MB)." };
+  if (text.length > MAX_BACKUP_BYTES) return { ok: false, error: "File is too large (limit 10 MB)." };
   let json: unknown;
   try {
     json = JSON.parse(text);
