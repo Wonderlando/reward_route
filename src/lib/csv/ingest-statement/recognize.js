@@ -26,13 +26,12 @@ export function inspectStatement(header, rows, adapter) {
   if (accountLabels.size > 1) throw Error('This export contains multiple cards. Upload a separate CSV for each card.');
   const evidence = [];
   if (adapter?.format === 'chase_activity' && has(/^post date$/) && cardActivityType) evidence.push('Chase activity layout and issuer transaction types');
-  if (adapter?.format === 'amex_activity' && (has(/^card member$/) || (has(/^appears on your statement as$/) && has(/^reference$/))))
-    evidence.push('Amex activity layout and issuer-specific headers');
+  const amexLayout = adapter?.format === 'amex_activity' && (has(/^card member$/) || (has(/^appears on your statement as$/) && has(/^reference$/)));
+  if (amexLayout) evidence.push('Amex activity layout and issuer-specific headers');
   if (accountLabels.size) evidence.push('Named credit card in account field');
   if (issuerPosting) evidence.push('Issuer-specific benefit or fee posting');
   const issuerEvidence = evidence.length > 0;
   if (has(/\bcredit card\b|\bcardholder\b|^card member$|^card (?:ending|last four|last 4)/)) evidence.push('Credit card account field');
   if (has(/\b(?:points earned|rewards points|membership rewards|ultimate rewards)\b/) && cardActivityType) evidence.push('Rewards fields and card activity types');
-  if (!evidence.length) throw Error('Could not verify credit card activity. Use an issuer export with card, rewards, or posting details. A date, description and amount alone are insufficient.');
-  return {evidence, issuerEvidence, namedCard: [...accountLabels][0]};
+  return {evidence, issuerEvidence, amexLayout, namedCard: [...accountLabels][0]};
 }

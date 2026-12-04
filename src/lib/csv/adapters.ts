@@ -96,6 +96,7 @@ export function normalizeColumns(columns: StatementColumns, rows: readonly strin
     else if (!description) error = "Missing description.";
     else if (rawPoints && (!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(rawPoints) || !Number.isSafeInteger(points))) error = "Invalid earned points.";
     else if (rawCredit && (applied === null || applied < 0 || applied > 10_000_000_000)) error = "Invalid applied credit.";
+    else if (applied && signedCents !== null && signedCents > 0 && applied > signedCents) error = "Applied credit exceeds the charge.";
     return {line: i + 2, date, signedCents, description, type: value(columns.type),
       reference: value(columns.reference), category: value(columns.category), points,
       creditCents: signedCents !== null && signedCents > 0 && applied !== null && applied > 0 ? applied : undefined, error};

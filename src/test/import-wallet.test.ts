@@ -499,3 +499,59 @@ describe('category spending totals',()=>{
     assert.equal(JSON.parse(requests[1].messages.at(-1).content).by_category.length,2);
   });
 });
+
+import {overCapPostings} from '@/lib/wallet/statement-credits';
+
+describe('red-team import cases', () => {
+  const file = (csv: string) => new File([csv], 'activity.csv');
+  const AMEX = 'Date,Description,Card Member,Amount,Category,Reference\n';
+  const CHASE = 'Transaction Date,Post Date,Description,Category,Type,Amount,Memo\n';
+  it('reports an Amex export uploaded as Chase as a card mismatch', async () => {
+    await assert.rejects(ingestStatement(file(AMEX + '03/01/2026,STARBUCKS,M SAMPLE,5.00,Food & Drink,R1'), TODAY, undefined, 'chase_sapphire_reserve'), /Amex activity columns/);
+  });
+  it('asks for a provider when an unknown layout is uploaded without one', async () => {
+    await assert.rejects(ingestStatement(file('When,Payee,Holder,Total,Kind,Id\n03/01/2026,Shop,Sample,5.00,Sale,1'), TODAY), /Connect an AI provider/);
+  });
+  it('rejects a file with two columns of the same mapped name', async () => {
+    const csv = 'Transaction Date,Post Date,Description,Category,Type,Amount,Reference,Amount\n2026-01-01,2026-01-01,SYNTHETIC,Shopping,Sale,-10.00,SYN-HEAD,999.00';
+    await assert.rejects(ingestStatement(file(csv), TODAY), /more than one "Amount" column/);
+  });
+  it('rejects statements in a currency other than USD', async () => {
+    const csv = 'Transaction Date,Post Date,Description,Category,Type,Amount,Reference,Points Earned,Currency\n2026-01-01,2026-01-01,SYNTHETIC EURO PURCHASE,Shopping,Sale,-10.00,SYN-EUR,10,EUR';
+    await assert.rejects(ingestStatement(file(csv), TODAY), /Only USD statements are supported/);
+  });
+  it('flags an applied benefit credit larger than its charge', async () => {
+    const r = await ingestStatement(file('Date,Description,Card Member,Amount,Category,Reference,Benefit Credit Applied\n05/02/2026,SAKS FIFTH AVENUE,M SAMPLE,10.00,Shopping,R2,500.00\n05/03/2026,SAKS FIFTH AVENUE,M SAMPLE,60.00,Shopping,R3,50.00'), TODAY);
+    assert.equal(r.rows.length, 1);
+    assert.match(r.errors.join(), /Applied credit exceeds the charge/);
+  });
+  it("keeps another card's charges out of this card's statement", async () => {
+    const r = await ingestStatement(file(CHASE + '05/01/2026,05/01/2026,AMEX PLATINUM ANNUAL FEE,Fees,Fee,-695.00,\n05/02/2026,05/02/2026,SAPPHIRE RESERVE ANNUAL FEE,Fees,Fee,-550.00,'), TODAY);
+    assert.deepEqual(r.rows.map(x => x.description), ['SAPPHIRE RESERVE ANNUAL FEE']);
+    assert.match(r.errors.join(), /names American Express Platinum/);
+  });
+  it('treats repeated issuer references as one transaction and flags conflicting ones', async () => {
+    const shell = '04/14/2026,SHELL OIL,M SAMPLE,800.44,Gas,REF100000\n';
+    const r = await ingestStatement(file(AMEX + shell.repeat(5) + '04/15/2026,DELTA,M SAMPLE,450.00,Travel,SAME1\n04/16/2026,WHOLE FOODS,M SAMPLE,80.00,Groceries,SAME1'), TODAY);
+    assert.deepEqual(r.rows.map(x => x.description), ['SHELL OIL', 'DELTA']);
+    assert.equal(r.repeated, 4);
+    assert.match(r.errors.join(), /Reference SAME1 is also used by a different transaction/);
+  });
+  it('keeps identical rows without a reference but counts them for a warning', async () => {
+    const r = await ingestStatement(file(AMEX.replace(',Reference', '') + '05/01/2026,COFFEE,M SAMPLE,4.00,Dining\n05/01/2026,COFFEE,M SAMPLE,4.00,Dining'), TODAY);
+    assert.equal(r.rows.length, 2);
+    assert.equal(r.identical, 1);
+  });
+  it('recognizes a re-import that adds a Reference column', async () => {
+    const before = await ingestStatement(file('Date,Description,Card Member,Amount,Category\n03/01/2026,STARBUCKS,M SAMPLE,5.00,Food & Drink\n03/02/2026,WHOLE FOODS,M SAMPLE,42.10,Groceries'), TODAY);
+    const after = await ingestStatement(file(AMEX + '03/01/2026,STARBUCKS,M SAMPLE,5.00,Food & Drink,320001\n03/02/2026,WHOLE FOODS,M SAMPLE,42.10,Groceries,320002'), TODAY);
+    assert.equal(mergeImportedHistory(before.rows, after.rows).added, 0);
+    assert.equal(mergeImportedHistory(after.rows, before.rows).added, 0);
+  });
+  it('lists benefit postings above what the credit allows', () => {
+    const posting = (id: string, cardId: 'amex_platinum'|'chase_sapphire_reserve', date: string, cents: number, creditId: string) => ({id, cardId, date, description: 'credit', signedCents: -cents, type: 'Adjustment', creditId});
+    const existing = [posting('a', 'amex_platinum', '2026-07-02', 20000, 'amex-hotel')];
+    const over = overCapPostings(existing, [posting('b', 'amex_platinum', '2026-07-12', 15000, 'amex-hotel'), posting('c', 'chase_sapphire_reserve', '2026-02-01', 45000, 'travel'), posting('d', 'amex_platinum', '2026-07-12', 1000, 'uber')]);
+    assert.deepEqual(over.map(o => [o.row.id, o.totalCents, o.limitCents]), [['b', 35000, 30000], ['c', 45000, 30000]]);
+  });
+});

@@ -1,7 +1,7 @@
 import {isOriginalDemo} from './lib/wallet/legacy-demo';
 import './style.css';
 import {demoBio} from './lib/wallet/demo';
-import {benefitUsage,creditMovement} from './lib/wallet/statement-credits';
+import {benefitUsage,creditMovement,overCapPostings} from './lib/wallet/statement-credits';
 import {CREDITS,creditPeriod} from './lib/credits';
 import {CARDS,CATEGORY_SHORT,TERMS} from './lib/engine/catalog';
 import {todayIso,isValidIsoDate,addYears} from './lib/engine/dates';
@@ -170,13 +170,16 @@ function configPage(){
    const profile = store.active, card = $('#upload-card').value;
    const connection = {provider:apiProvider, key:apiKey, model:parleyModel, signal};
    const rows = [], errors = [], reports = [], notices = [];
+   let repeated = 0, identical = 0;
    const active = () => !signal.aborted && review.isConnected && store.active === profile;
    for (const file of files) {
      if (!active()) return;
      review.textContent = 'Reading ' + file.name + (connection.key ? ' and checking statement type and mapping columns with your provider…' : '…');
      try {
        const result = await ingestStatement(file, day, connection, card);
+       if (!wallet()[result.cardId].selected) throw Error('This file is for ' + name(result.cardId) + ', which is not in your wallet. Add the card in Wallet first.');
        rows.push(...result.rows);
+       repeated += result.repeated; identical += result.identical;
        if (result.notice) notices.push(file.name + ': ' + result.notice);
        errors.push(...result.errors.map(error => file.name + ', ' + error));
        const fields = Object.entries(result.columns).filter(([,i]) => Number.isInteger(i))
@@ -192,9 +195,15 @@ function configPage(){
    const changes = preview.changed;
    historyDraft = changes.length ? {profile,rows:changes} : null;
    const matches = changes.filter(r => r.creditId);
+   const warnings = [
+     ...(repeated ? [repeated + ' repeated row' + (repeated===1?'':'s') + ' with the same issuer reference skipped.'] : []),
+     ...(identical ? [identical + ' identical row' + (identical===1?'':'s') + ' without a reference imported as separate purchases. Check the file if that is unexpected.'] : []),
+     ...overCapPostings(wallet().history || [], matches).map(o => o.row.date + ' · ' + o.row.description + ' takes ' + o.benefit.name + ' to ' + formatUsd(o.totalCents) + ', above its ' + formatUsd(o.limitCents) + ' limit. Check the statement; balances count at most the limit.'),
+   ];
    review.innerHTML = `<div class="notice"><strong>${preview.added} new year-to-date transactions</strong>
      <p>${preview.updated} existing transactions enriched · ${rows.length-changes.length} unchanged or repeated · ${errors.length} import issue${errors.length===1?'':'s'}</p>
      ${notices.map(message=>'<p>'+esc(message)+'</p>').join('')}
+     ${warnings.length ? '<details open><summary>Warnings</summary>'+warnings.map(w=>'<p>'+esc(w)+'</p>').join('')+'</details>' : ''}
      ${reports.length ? '<details><summary>Column mapping</summary>'+reports.join('')+'</details>' : ''}
      ${errors.length ? '<details open><summary>Import issues</summary>'+errors.slice(0,50).map(e=>'<p>'+esc(e)+'</p>').join('')+'</details>' : ''}
      ${changes.length ? '<details open><summary>Preview transactions</summary>'+changes.slice(0,3).map(r=>'<p>'+esc(r.date)+' · '+esc(r.description)+' · '+formatUsd(r.signedCents)+(r.points===undefined?'':' · '+r.points+' pts')+'</p>').join('')+'</details>' : ''}

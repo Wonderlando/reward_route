@@ -54,11 +54,18 @@ export async function ingestStatement(file, today, connection, chosenCard) {
   const [header] = parsed.rows;
   if (parsed.rows.length < 2) throw Error('Include a header and at least one transaction.');
   if (header.length > 120 || header.some(h => h.length > 160)) throw Error('Column header exceeds the supported size.');
+  const currency = header.findIndex(h => /^currency(?: code)?$/i.test(h.trim()));
+  const foreign = currency < 0 ? undefined : parsed.rows.slice(1).map(r => (r[currency] || '').trim()).find(v => v && !/^usd$/i.test(v));
+  if (foreign) throw Error('Only USD statements are supported. This file lists amounts in ' + foreign.slice(0, 12) + '.');
   const adapter = detectAdapter(header);
-  const {evidence, issuerEvidence, namedCard} = inspectStatement(header, parsed.rows.slice(1), adapter);
+  const {evidence, issuerEvidence, amexLayout, namedCard} = inspectStatement(header, parsed.rows.slice(1), adapter);
+  if (!evidence.length) throw Error(!connection?.key && !adapter
+    ? 'This is not a standard Amex or Chase activity layout. Connect an AI provider to map its columns, or download the activity CSV from your issuer.'
+    : 'Could not verify credit card activity. Use an issuer export with card, rewards, or posting details. A date, description and amount alone are insufficient.');
   if (chosenCard && namedCard && chosenCard !== namedCard) throw Error('Selected card differs from the card identified in this file.');
   const cardHint = namedCard || chosenCard || adapter?.cardId;
   if (adapter?.format === 'chase_activity' && cardHint !== adapter.cardId) throw Error('This file has Chase activity columns. Check the statement card.');
+  if (amexLayout && cardHint !== adapter.cardId) throw Error('This file has Amex activity columns. Check the statement card.');
   const builtIn = adapter && cardHint === adapter.cardId
     ? {card: adapter.cardId, ...issuerColumns(adapter, header)} : null;
   let mapping = builtIn, method = 'Built-in issuer verification and mapping';
@@ -87,8 +94,13 @@ export async function ingestStatement(file, today, connection, chosenCard) {
   if (!connection?.key && !issuerEvidence) throw Error('This file needs a connected provider to verify its statement type.');
   if (!mapping) throw Error('Connect an AI provider to map this format and select its statement card.');
   const {card: cardId, ...columns} = mapping;
-  const occurrences = new Map(), rows = [], errors = [];
-  let outsideYear = 0;
+  const label = h => h.trim().toLowerCase().replace(/\s+/g, ' ');
+  for (const i of Object.values(columns).filter(Number.isInteger))
+    if (header.filter(h => label(h) === label(header[i])).length > 1) throw Error('This file has more than one "' + header[i].trim() + '" column. Remove the duplicate and upload again.');
+  const [otherCard, otherName] = cardId === 'amex_platinum'
+    ? [/\bsapphire reserve\b/i, 'Chase Sapphire Reserve'] : [/\b(?:amex|american express)\b.*\bplatinum\b/i, 'American Express Platinum'];
+  const occurrences = new Map(), references = new Map(), rows = [], errors = [];
+  let outsideYear = 0, repeated = 0, identical = 0;
   for (const row of normalizeColumns(columns, parsed.rows)) {
     if (row.error || row.date > today) {
       errors.push('Row ' + row.line + ': ' + (row.error || 'Future date.'));
@@ -96,22 +108,56 @@ export async function ingestStatement(file, today, connection, chosenCard) {
     }
     if (row.date.slice(0,4) !== today.slice(0,4)) { outsideYear++; continue; }
     const description = row.description.slice(0,200);
-    const base = JSON.stringify([cardId, row.date, row.signedCents, description, (builtIn && builtIn.reference === undefined ? '' : row.reference.slice(0,120))]);
+    if (otherCard.test(description)) {
+      errors.push('Row ' + row.line + ': names ' + otherName + ', a different card. Import it with that card\'s statement.');
+      continue;
+    }
+    const reference = builtIn && builtIn.reference === undefined ? '' : row.reference.slice(0,120);
+    // An issuer reference identifies one transaction: repeats are the same row, a reuse on different details is an error.
+    if (reference) {
+      const content = JSON.stringify([row.date, row.signedCents, description]), seen = references.get(reference);
+      if (seen !== undefined) {
+        if (seen === content) repeated++;
+        else errors.push('Row ' + row.line + ': Reference ' + reference + ' is also used by a different transaction.');
+        continue;
+      }
+      references.set(reference, content);
+    }
+    const base = JSON.stringify([cardId, row.date, row.signedCents, description, reference]);
     const n = (occurrences.get(base) || 0) + 1;
     occurrences.set(base, n);
+    if (n > 1) identical++;
     rows.push({id: base + '#' + n, cardId, date: row.date, description, signedCents: row.signedCents,
       type: row.type.slice(0,80), category: row.category.slice(0,100) || undefined, points: row.points, creditCents: row.creditCents});
   }
   if (errors.length > rows.length + outsideYear) throw Error('Most rows do not match the expected transaction fields. ' + errors[0]);
-  return {rows, errors, outsideYear, method, notice, cardId, columns, header};
+  return {rows, errors, outsideYear, repeated, identical, method, notice, cardId, columns, header};
 }
 
 // Preserve legacy identities and fill only previously unreported fields on overlapping uploads.
+// A row imported without a Reference column is the same transaction as one imported with it.
+function contentOf(id) {
+  try {
+    const [card, date, cents, description, reference] = JSON.parse(id.slice(0, id.lastIndexOf('#')));
+    return {key: JSON.stringify([card, date, cents, description]), hasReference: Boolean(reference)};
+  } catch { return null; }
+}
+
 export function mergeImportedHistory(history, incoming) {
   const byId = new Map(history.map(row => [row.id, row]));
+  const byContent = new Map(), claimed = new Set();
+  for (const row of history) {
+    const content = contentOf(row.id);
+    if (content) byContent.set(content.key, [...(byContent.get(content.key) || []), {row, hasReference: content.hasReference}]);
+  }
   const changed = new Map();
   for (const row of incoming) {
-    const existing = byId.get(row.id);
+    let existing = byId.get(row.id);
+    if (!existing) {
+      const content = contentOf(row.id);
+      existing = content && byContent.get(content.key)?.find(e => e.hasReference !== content.hasReference && !claimed.has(e.row.id))?.row;
+    }
+    if (existing) claimed.add(existing.id);
     let merged = row;
     if (existing) {
       const additions = {};
@@ -121,8 +167,8 @@ export function mergeImportedHistory(history, incoming) {
       if (!Object.keys(additions).length) continue;
       merged = {...existing, ...additions};
     }
-    byId.set(row.id, merged);
-    changed.set(row.id, merged);
+    byId.set(merged.id, merged);
+    changed.set(merged.id, merged);
   }
   const added = byId.size - history.length;
   return {history: [...byId.values()], changed: [...changed.values()], added, updated: changed.size - added};

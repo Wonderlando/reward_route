@@ -36,6 +36,19 @@ export function creditMovement(row: Activity) {
   return row.creditCents ?? (row.creditId ? -row.signedCents : 0);
 }
 
+// Incoming benefit postings that take their credit past its amount: per period, or per posting when the credit has no fixed period.
+export function overCapPostings(history: readonly Activity[], incoming: readonly Activity[]) {
+  const all = new Map([...history, ...incoming].map(r => [r.id, r]));
+  return incoming.flatMap(row => {
+    const benefit = CREDITS.find(b => b.id === row.creditId && b.card === row.cardId);
+    if (!benefit) return [];
+    const period = creditPeriod(benefit.period, row.date);
+    const totalCents = [...all.values()].filter(r => r.creditId === benefit.id && r.cardId === row.cardId &&
+      (period ? r.date >= period.key && r.date < period.reset : r.id === row.id)).reduce((n, r) => n + creditMovement(r), 0);
+    return totalCents > benefit.amount ? [{ row, benefit, totalCents, limitCents: benefit.amount }] : [];
+  });
+}
+
 // A manually entered balance includes postings through its confirmation date.
 export function benefitUsage(w: Wallet, benefit: typeof CREDITS[number], day: string) {
   const period = creditPeriod(benefit.period, day);
