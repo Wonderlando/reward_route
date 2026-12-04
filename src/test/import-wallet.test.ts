@@ -116,10 +116,14 @@ describe("applying imports to the wallet", () => {
     assert.equal(after.events.length, 1);
     assert.equal(chaseRemainingCents(after), 3000);
   });
-  it("credits for a different account label do not reduce this account", () => {
+  it("renaming the card nickname keeps imported travel credits", () => {
+    const rename = (w: Wallet) => ({ ...w, chase_sapphire_reserve: { ...w.chase_sapphire_reserve, account: "CSR travel" } });
     const after = applyAll(demoWallet(TODAY), sampleChaseCsv(TODAY)).wallet;
-    const renamed = { ...after, chase_sapphire_reserve: { ...after.chase_sapphire_reserve, account: "Other ••1111" } };
-    assert.equal(chaseRemainingCents(renamed), 3000);
+    assert.notEqual(chaseRemainingCents(after), 3000);
+    assert.equal(chaseRemainingCents(rename(after)), chaseRemainingCents(after));
+    const w = demoWallet(TODAY), without = chaseRemainingCents(w)!;
+    w.history = [...(w.history || []), { id: "x", cardId: "chase_sapphire_reserve", date: "2026-06-10", description: "TRAVEL CREDIT $300/YEAR", signedCents: -1000, type: "Adjustment", creditId: "travel" }];
+    assert.equal(chaseRemainingCents(rename(w)), Math.max(0, without - 1000));
   });
   it("remaining credit never goes below zero", () => {
     const csv = [header, "06/10/2026,06/10/2026,TRAVEL CREDIT,Travel,Adjustment,100.00,"].join("\n");
@@ -553,5 +557,46 @@ describe('red-team import cases', () => {
     const existing = [posting('a', 'amex_platinum', '2026-07-02', 20000, 'amex-hotel')];
     const over = overCapPostings(existing, [posting('b', 'amex_platinum', '2026-07-12', 15000, 'amex-hotel'), posting('c', 'chase_sapphire_reserve', '2026-02-01', 45000, 'travel'), posting('d', 'amex_platinum', '2026-07-12', 1000, 'uber')]);
     assert.deepEqual(over.map(o => [o.row.id, o.totalCents, o.limitCents]), [['b', 35000, 30000], ['c', 45000, 30000]]);
+  });
+});
+
+import {creditAmount} from '@/lib/credits';
+import {baselinesCoveredBy} from '@/lib/wallet/statement-credits';
+
+describe('red-team credit balance cases', () => {
+  const row = (id: string, cardId: 'amex_platinum'|'chase_sapphire_reserve', date: string, description: string, signedCents: number, extra: Partial<Activity> = {}): Activity =>
+    ({id, cardId, date, description, signedCents, type: 'Adjustment', ...extra});
+  const benefit = (id: string) => CREDITS.find(c => c.id === id)!;
+  it('gives Uber Cash $35 in December and $15 in other months', () => {
+    assert.equal(creditAmount(benefit('uber'), '2026-12-04'), 3500);
+    assert.equal(creditAmount(benefit('uber'), '2026-11-30'), 1500);
+    const w = emptyPersonalWallet();
+    w.history = [row('u', 'amex_platinum', '2026-12-01', 'Uber Cash credit', -3500)];
+    recordBenefits(w.history, w);
+    assert.equal(benefitUsage(w, benefit('uber'), '2026-12-04')?.usedCents, 3500);
+  });
+  it('marks Global Entry used from an imported posting', () => {
+    const w = emptyPersonalWallet();
+    w.history = [row('g', 'amex_platinum', '2026-03-10', 'Global Entry credit', -12000)];
+    recordBenefits(w.history, w);
+    const usage = benefitUsage(w, benefit('amex-entry'), '2026-06-15');
+    assert.equal(usage?.usedCents, 12000);
+    assert.equal(usage?.periodKey, '2030-03-10');
+  });
+  it('counts a Benefit Credit Applied column toward the matching credit', () => {
+    const w = emptyPersonalWallet();
+    w.history = [row('t', 'amex_platinum', '2026-12-01', 'UBER TRIP', 2000, {type: 'Sale', creditCents: 1500})];
+    recordBenefits(w.history, w);
+    assert.equal(w.history[0].creditId, 'uber');
+    assert.equal(benefitUsage(w, benefit('uber'), '2026-12-04')?.usedCents, 1500);
+  });
+  it('finds manual amounts that an imported posting in the same period would be hidden behind', () => {
+    const w = emptyPersonalWallet();
+    w.credits = {resy: {usedCents: 0, periodKey: '2026-10-01', confirmedOn: '2026-12-04'}, uber: {usedCents: 0, periodKey: '2026-12-01', confirmedOn: '2026-12-04'}};
+    const incoming = [row('r', 'amex_platinum', '2026-11-15', 'Resy credit', -10000, {creditId: 'resy'})];
+    assert.deepEqual(baselinesCoveredBy(w, incoming), ['resy']);
+    const { resy, ...rest } = w.credits;
+    w.credits = rest; w.history = incoming;
+    assert.equal(benefitUsage(w, benefit('resy'), '2026-12-04')?.usedCents, 10000);
   });
 });

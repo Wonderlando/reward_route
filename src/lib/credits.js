@@ -1,6 +1,6 @@
 // Amounts are the maximum available in each listed period, in cents.
 export const CREDITS = [
-  {id:'uber',card:'amex_platinum',name:'Uber Cash',amount:1500,period:'month'},
+  {id:'uber',card:'amex_platinum',name:'Uber Cash',amount:1500,period:'month',monthAmounts:{12:3500}},
   {id:'digital',card:'amex_platinum',name:'Digital entertainment',amount:2500,period:'month'},
   {id:'walmart',card:'amex_platinum',name:'Walmart+',amount:1295,period:'month'},
   {id:'resy',card:'amex_platinum',name:'Resy',amount:10000,period:'quarter'},
@@ -25,6 +25,10 @@ export const CREDITS = [
   {id:'chase-hotels',card:'chase_sapphire_reserve',name:'Select Chase Travel hotels',amount:25000,period:'limited'},
   {id:'chase-entry',card:'chase_sapphire_reserve',name:'Global Entry, TSA PreCheck or NEXUS',amount:12000,period:'account'},
 ];
+// The most a credit gives in the period containing this date (Uber Cash adds $20 in December).
+export function creditAmount(benefit, date) {
+  return benefit.monthAmounts?.[Number(date.slice(5,7))] ?? benefit.amount;
+}
 export function creditPeriod(period, today) {
   const year=Number(today.slice(0,4)), month=Number(today.slice(5,7));
   if(period==='account'||period==='travel'||period==='limited') return null;

@@ -1,6 +1,6 @@
 // Versioned, validated wallet schema. Stored only in this browser's localStorage.
 import { demoWallet } from './demo';
-import { matchPostedBenefit, type Activity } from './statement-credits';
+import { matchAppliedCredit, matchPostedBenefit, type Activity } from './statement-credits';
 export { demoWallet, DEMO_ACCOUNT } from './demo';
 import { z } from "zod";
 import { addDays, addYears, isValidIsoDate, yearOf } from "../engine/dates";
@@ -135,7 +135,7 @@ export function creditEventsApplied(w: Wallet): ImportedEvent[] {
   const { asOf, benefitYearStart } = c.credit;
   const end = addYears(benefitYearStart, 1);
   return w.events.filter(
-    (e) => e.kind === "travel_credit" && e.cardId === "chase_sapphire_reserve" && e.account === c.account && e.date > asOf && e.date >= benefitYearStart && e.date < end,
+    (e) => e.kind === "travel_credit" && e.cardId === "chase_sapphire_reserve" && e.date > asOf && e.date >= benefitYearStart && e.date < end,
   );
 }
 
@@ -148,10 +148,9 @@ export function airfareEventsApplied(w: Wallet): ImportedEvent[] {
 
 export function recordBenefits(rows: Activity[], wallet: Wallet) {
   for (const row of rows) {
-    const matched = row.creditId ?? matchPostedBenefit(row);
+    const matched = row.creditId ?? matchPostedBenefit(row) ?? matchAppliedCredit(row);
     if (!matched) continue;
     row.creditId = matched;
-    if (row.creditId === 'travel' && row.creditCents === undefined) row.account ??= wallet.chase_sapphire_reserve.account;
   }
 }
 
@@ -171,7 +170,7 @@ export function chaseRemainingCents(w: Wallet): number | null {
   const end = addYears(c.benefitYearStart,1);
   for (const r of w.history || []) {
     if (r.cardId !== 'chase_sapphire_reserve' || r.creditId !== 'travel' || r.creditCents !== undefined ||
-        r.account !== card.account || r.date <= c.asOf || r.date < c.benefitYearStart || r.date >= end) continue;
+        r.date <= c.asOf || r.date < c.benefitYearStart || r.date >= end) continue;
     const k = key(r.date,-r.signedCents,r.description), count = existing.get(k) ?? 0;
     if (count) existing.set(k,count-1);
     else used -= r.signedCents;
